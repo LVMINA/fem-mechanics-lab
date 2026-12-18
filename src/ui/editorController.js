@@ -110,6 +110,7 @@ export class CanvasEditorController {
       node: 'crosshair',
       member: 'crosshair',
       support: 'pointer',
+      joint: 'pointer',
       delete: 'not-allowed',
     };
     this.canvas.style.cursor = map[this.tool] || 'default';
@@ -322,6 +323,24 @@ export class CanvasEditorController {
             if (!node) return null;
             node.support = node.support === this.supportBrush ? 'none' : this.supportBrush;
             return { select: { type: 'node', id: node.id } };
+          });
+        }
+        return;
+      }
+
+      // RIGID / HINGE JOINT TOGGLE TOOL
+      if (this.tool === 'joint') {
+        const magNode = this._findMagneticNode(pos.x, pos.y, freshCtx.frameState, freshCtx.deformScale);
+        if (magNode) {
+          this.cb.onMutateBlueprint((bp) => {
+            const node = bp.nodes.find((n) => n.id === magNode.id);
+            if (!node) return null;
+            node.jointType = node.jointType === 'hinge' ? 'rigid' : 'hinge';
+            const modeText = node.jointType === 'hinge' ? '铰接销轴 (M=0 释放弯矩)' : '刚性焊接 (传递弯矩)';
+            return {
+              select: { type: 'node', id: node.id },
+              toast: `节点 ${node.id} 已切换为：${modeText}`,
+            };
           });
         }
         return;

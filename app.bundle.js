@@ -588,6 +588,27 @@ class MechanicsLabApp {
       this._refreshComparePanel();
     });
 
+    // Inspector quick rigid/hinge toggle button
+    document.getElementById('inspector-body').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-toggle-joint-node]');
+      if (!btn) return;
+      const nid = btn.dataset.toggleJointNode;
+      if (this.simPhase !== 'editing') {
+        this._resetToBlueprint({ autoSaveSnapshot: false });
+      }
+      const node = this.blueprint.nodes.find((n) => n.id === nid);
+      if (!node) return;
+      this.history.push(deepClone(this.blueprint));
+      node.jointType = node.jointType === 'hinge' ? 'rigid' : 'hinge';
+      this._reinitBackendFromBlueprint();
+      this._syncAllUi();
+      this._showToast(
+        node.jointType === 'hinge'
+          ? `节点 ${nid} 已改为铰接销轴 (释放弯矩 M=0)`
+          : `节点 ${nid} 已改为刚性焊接 (传递弯矩)`
+      );
+    });
+
     // Compare panel inline ghost toggle & event log click highlight
     document.getElementById('compare-body').addEventListener('change', (e) => {
       if (e.target.id === 'chk-ghost-inline') {
@@ -657,6 +678,9 @@ class MechanicsLabApp {
         this._syncToolButtons();
       } else if (e.key === '5') {
         this.editor.setTool('delete');
+        this._syncToolButtons();
+      } else if (e.key === '6') {
+        this.editor.setTool('joint');
         this._syncToolButtons();
       } else if (e.key === 'Delete' || e.key === 'Backspace') {
         if (this.selectedMemberIds.size > 0 || this.selectedItem) {
@@ -957,6 +981,7 @@ class MechanicsLabApp {
       node: '添加节点：点空白放节点 · 点已有杆件可自动一分为二插节点 · 按住 Alt 临时关网格吸附',
       member: '连续连杆：左键 A→B→C 连续拉杆（磁吸已有节点）· 短按右键或 Esc 断开链条 · 右键拖动平移',
       support: '布置支座：选择下方支座类型后点击节点应用/取消 · 建议桥梁一端用固定铰、一端用滑动支座',
+      joint: '刚/铰节点：点击任意节点在「刚性焊接（传弯矩）」与「铰接销轴（空心圆 · M=0）」间切换，配合「弯矩 M」视图效果最直观',
       delete: '删除模式：点击任意构件或节点直接删除 · Ctrl+Z 随时撤销',
     };
     const tipEl = document.getElementById('canvas-tool-tip');
@@ -1170,6 +1195,10 @@ class MechanicsLabApp {
       titleEl.textContent = '强度利用率 η（组合应力 / 屈服或欧拉屈曲极限）';
       unitEl.textContent = '0% → 100%';
       ticksEl.innerHTML = `<span>0% 轻载</span><span>25%</span><span>50%</span><span>85% 预警</span><span>100% 屈服/失效</span>`;
+    } else if (this.viewMode === 'moment') {
+      titleEl.textContent = '弯矩视图 M（包络面绘于受拉侧 · 按 |M|/My 着色 · 过滤 <5%）';
+      unitEl.textContent = '0% → 100% My';
+      ticksEl.innerHTML = `<span><5% 过滤</span><span>25% My</span><span>50% My</span><span>85% My</span><span>100% My</span>`;
     } else {
       const st = this.backend.getFrameState();
       let maxN = 100;
@@ -5083,6 +5112,15 @@ const AXIAL_STOPS = [
   { t: 1.0, c: [239, 68, 68] },    // Strong tension (vivid red)
 ];
 
+// Bending Moment Utilization (|M| / My): Cool Neutral Slate -> Pale Ice Blue -> Gold -> Orange -> Red
+const MOMENT_STOPS = [
+  { t: 0.0, c: [82, 96, 113] },    // <5% filtered low moment gray-slate
+  { t: 0.2, c: [56, 189, 248] },   // 20% pale blue
+  { t: 0.5, c: [250, 204, 21] },   // 50% yellow-gold
+  { t: 0.8, c: [251, 146, 60] },   // 80% orange
+  { t: 1.0, c: [239, 68, 68] },    // 100% My crimson
+];
+
 function getUtilizationColor(member) {
   if (member.status === 'fractured') {
     return '#64748b';
@@ -5110,15 +5148,52 @@ function getAxialForceColor(member, maxAbsAxial) {
   return sampleStops(AXIAL_STOPS, t);
 }
 
+function getMomentColor(member) {
+  if (member.status === 'fractured' || member.tensionOnly) {
+    return '#475569';
+  }
+  const mu = member.bendingUtilization || 0;
+  if (mu < 0.05) {
+    return '#526071'; // <5% noise filtered to neutral cool gray
+  }
+  if (mu > 1.05) {
+    return '#e11d74'; // Elastic bending overload >100% My
+  }
+  return sampleStops(MOMENT_STOPS, mu);
+}
+
+function getMomentColorAlpha(ratio, alpha = 0.28) {
+  if (ratio > 1.05) return `rgba(225, 29, 116, ${alpha})`;
+  const clamped = Math.max(0, Math.min(1, ratio));
+  for (let i = 0; i < MOMENT_STOPS.length - 1; i++) {
+    const a = MOMENT_STOPS[i];
+    const b = MOMENT_STOPS[i + 1];
+    if (clamped >= a.t && clamped <= b.t) {
+      const f = (clamped - a.t) / Math.max(1e-6, b.t - a.t);
+      return rgbStr(
+        lerp(a.c[0], b.c[0], f),
+        lerp(a.c[1], b.c[1], f),
+        lerp(a.c[2], b.c[2], f),
+        alpha
+      );
+    }
+  }
+  return rgbStr(239, 68, 68, alpha);
+}
+
 function getMemberDisplayColor(member, viewMode, maxAbsAxial) {
   if (viewMode === 'axial') {
     return getAxialForceColor(member, maxAbsAxial);
+  }
+  if (viewMode === 'moment') {
+    return getMomentColor(member);
   }
   return getUtilizationColor(member);
 }
 
 function getGradientCss(viewMode) {
-  const stops = viewMode === 'axial' ? AXIAL_STOPS : UTIL_STOPS;
+  const stops =
+    viewMode === 'axial' ? AXIAL_STOPS : viewMode === 'moment' ? MOMENT_STOPS : UTIL_STOPS;
   const parts = stops.map(
     (s) => `rgb(${s.c[0]},${s.c[1]},${s.c[2]}) ${(s.t * 100).toFixed(0)}%`
   );
@@ -5127,6 +5202,8 @@ function getGradientCss(viewMode) {
 
 exports.getUtilizationColor = getUtilizationColor;
 exports.getAxialForceColor = getAxialForceColor;
+exports.getMomentColor = getMomentColor;
+exports.getMomentColorAlpha = getMomentColorAlpha;
 exports.getMemberDisplayColor = getMemberDisplayColor;
 exports.getGradientCss = getGradientCss;
 
@@ -5134,7 +5211,7 @@ exports.getGradientCss = getGradientCss;
 
 __modules["src/ui/canvasRenderer.js"] = function (module, exports, __require) {
 'use strict';
-const { getMemberDisplayColor } = __require("./colormaps.js");
+const { getMemberDisplayColor, getMomentColorAlpha } = __require("./colormaps.js");
 
 /**
  * High-DPI 2D Engineering CAE Canvas Renderer.
@@ -5300,6 +5377,11 @@ class FemCanvasRenderer {
       } else {
         this._drawRigidMember(ctx, m, n1, n2, color, deformScale, isHovered, isSelected, showIds, showWarningGlow);
       }
+    }
+
+    // Bending Moment Diagram (BMD) translucent filled envelopes + Top 3 Peak Badges in 'moment' view!
+    if (viewMode === 'moment' && members.length > 0) {
+      this._drawBendingMomentEnvelopes(ctx, members, nodeMap, deformScale);
     }
 
     // Supports & Nodes
@@ -5774,23 +5856,215 @@ class FemCanvasRenderer {
     ctx.stroke();
   }
 
+  /**
+   * Bending Moment Diagram (BMD) filled envelopes drawn on the TENSION side of every bending member:
+   * - Filters <5% My micro-noise
+   * - Skips zero-bending cables and pure pin-pin truss bars (with no interior load)
+   * - Annotates Top 3 peak bending moment values (kN*m) with clean lightweight callout badges
+   */
+  _drawBendingMomentEnvelopes(ctx, members, nodeMap, deformScale) {
+    let globalMaxM = 0;
+    for (const m of members) {
+      if (m.status === 'fractured' || m.tensionOnly) continue;
+      if ((m.bendingUtilization || 0) < 0.05) continue;
+      globalMaxM = Math.max(globalMaxM, m.maxMoment || 0);
+    }
+    if (globalMaxM < 500) return;
+
+    // Normalize max envelope height visually to ~1.15m in world units (clamped cleanly in pixels)
+    const maxWorldHeight = Math.min(1.4, Math.max(0.55, 68 / Math.max(20, this.camera.pixelsPerMeter)));
+    const mToWorld = maxWorldHeight / globalMaxM;
+
+    const peakCandidates = [];
+    const samples = 14;
+
+    ctx.save();
+    for (const m of members) {
+      if (m.status === 'fractured' || m.tensionOnly) continue;
+      // Pure pin-pin strut with no interior load carries strictly zero moment -> skip envelope
+      if (m.hinge1 && m.hinge2 && !m.interiorLoad) continue;
+      if ((m.bendingUtilization || 0) < 0.05) continue;
+
+      const n1 = nodeMap.get(m.n1);
+      const n2 = nodeMap.get(m.n2);
+      if (!n1 || !n2) continue;
+
+      const x1 = n1.x0 + n1.ux * deformScale;
+      const y1 = n1.y0 + n1.uy * deformScale;
+      const x2 = n2.x0 + n2.ux * deformScale;
+      const y2 = n2.y0 + n2.uy * deformScale;
+      const dx = x2 - x1;
+      const dy = y2 - y1;
+      const L = Math.max(1e-4, Math.hypot(dx, dy));
+      const ux = dx / L;
+      const uy = dy / L;
+      // Local +n normal (-uy, ux); structural tension-side convention draws positive sagging M toward -n!
+      const nx = -uy;
+      const ny = ux;
+
+      // Exact bending moment diagram M_diag(xi):
+      // M_diag(0) = -moment1, M_diag(1) = +moment2, plus interior point-load triangle if present
+      const mStart = -m.moment1;
+      const mEnd = +m.moment2;
+      const il = m.interiorLoad;
+      const evalM = (xi) => {
+        let val = (1 - xi) * mStart + xi * mEnd;
+        if (il) {
+          const a = il.xi;
+          const tri = xi <= a ? il.q * m.length0 * (1 - a) * xi : il.q * m.length0 * a * (1 - xi);
+          val += tri;
+        }
+        return val;
+      };
+
+      // Build ordered parameter list including exact interior load point a so peak kink is sharp
+      const tList = [];
+      for (let i = 0; i <= samples; i++) tList.push(i / samples);
+      if (il && il.xi > 0.02 && il.xi < 0.98) {
+        tList.push(il.xi);
+        tList.sort((a, b) => a - b);
+      }
+
+      const basePts = [];
+      const envPts = [];
+      let localBestAbs = 0;
+      let localBestPt = null;
+      let localBestVal = 0;
+
+      for (const xi of tList) {
+        const mVal = evalM(xi);
+        const bx = x1 + ux * (xi * L);
+        const by = y1 + uy * (xi * L);
+        // Tension side offset: -n * (mVal * mToWorld)
+        const off = -mVal * mToWorld;
+        const ex = bx + nx * off;
+        const ey = by + ny * off;
+        const sb = this.worldToScreen(bx, by);
+        const se = this.worldToScreen(ex, ey);
+        basePts.push(sb);
+        envPts.push(se);
+
+        if (Math.abs(mVal) > localBestAbs) {
+          localBestAbs = Math.abs(mVal);
+          localBestVal = mVal;
+          localBestPt = { sx: se.x, sy: se.y, wx: bx, wy: by, memberId: m.id };
+        }
+      }
+
+      const ratio = m.bendingUtilization || 0;
+      const fillCol = getMomentColorAlpha(ratio, 0.28);
+      const strokeCol = getMomentColorAlpha(ratio, 0.85);
+
+      // Fill polygon between beam centerline and BMD envelope curve
+      ctx.beginPath();
+      ctx.moveTo(basePts[0].x, basePts[0].y);
+      for (let i = 0; i < envPts.length; i++) {
+        ctx.lineTo(envPts[i].x, envPts[i].y);
+      }
+      for (let i = basePts.length - 1; i >= 0; i--) {
+        ctx.lineTo(basePts[i].x, basePts[i].y);
+      }
+      ctx.closePath();
+      ctx.fillStyle = fillCol;
+      ctx.fill();
+
+      // Subtle engineering ordinate hatch lines perpendicular to beam
+      ctx.strokeStyle = getMomentColorAlpha(ratio, 0.42);
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      for (let i = 1; i < basePts.length - 1; i += 2) {
+        ctx.moveTo(basePts[i].x, basePts[i].y);
+        ctx.lineTo(envPts[i].x, envPts[i].y);
+      }
+      ctx.stroke();
+
+      // Crisp envelope crest outline
+      ctx.strokeStyle = strokeCol;
+      ctx.lineWidth = 1.7;
+      ctx.beginPath();
+      ctx.moveTo(envPts[0].x, envPts[0].y);
+      for (let i = 1; i < envPts.length; i++) {
+        ctx.lineTo(envPts[i].x, envPts[i].y);
+      }
+      ctx.stroke();
+
+      if (localBestPt && localBestAbs >= 500) {
+        peakCandidates.push({
+          ...localBestPt,
+          absM: localBestAbs,
+          valM: localBestVal,
+          ratio,
+        });
+      }
+    }
+
+    // Deduplicate nearby peaks (e.g., both sides of the same rigid joint) and show Top 3 callout badges
+    peakCandidates.sort((a, b) => b.absM - a.absM);
+    const topPeaks = [];
+    for (const c of peakCandidates) {
+      const tooClose = topPeaks.some((p) => Math.hypot(p.wx - c.wx, p.wy - c.wy) < 0.45);
+      if (!tooClose) {
+        topPeaks.push(c);
+        if (topPeaks.length >= 3) break;
+      }
+    }
+
+    ctx.font = '700 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    for (let idx = 0; idx < topPeaks.length; idx++) {
+      const p = topPeaks[idx];
+      const tag = `M${idx + 1}: ${(p.absM / 1000).toFixed(1)} kN·m`;
+      const tw = ctx.measureText(tag).width + 10;
+      const bx = p.sx;
+      const by = p.sy - 13;
+
+      ctx.fillStyle = 'rgba(11, 16, 23, 0.92)';
+      ctx.fillRect(bx - tw / 2, by - 8, tw, 16);
+      ctx.strokeStyle = p.ratio >= 0.85 ? '#fb923c' : '#38bdf8';
+      ctx.lineWidth = 1.2;
+      ctx.strokeRect(bx - tw / 2, by - 8, tw, 16);
+      ctx.fillStyle = p.ratio >= 0.85 ? '#fde68a' : '#e0f2fe';
+      ctx.fillText(tag, bx, by);
+
+      // Anchor dot on peak crest
+      ctx.beginPath();
+      ctx.arc(p.sx, p.sy, 3.2, 0, Math.PI * 2);
+      ctx.fillStyle = p.ratio >= 0.85 ? '#f97316' : '#38bdf8';
+      ctx.fill();
+    }
+
+    ctx.restore();
+  }
+
   _drawNode(ctx, n, sx, sy, isHovered, isSelected, showIds) {
     ctx.save();
-    const r = isHovered || isSelected ? 6.5 : 4.5;
+    const isHinge = n.jointType === 'hinge';
+    const r = isHovered || isSelected ? 7.0 : isHinge ? 5.6 : 4.5;
     ctx.beginPath();
     ctx.arc(sx, sy, r, 0, Math.PI * 2);
-    ctx.fillStyle = n.support && n.support !== 'none' ? '#38bdf8' : '#e2e8f0';
-    ctx.fill();
-    ctx.lineWidth = isHovered || isSelected ? 2.2 : 1.4;
-    ctx.strokeStyle = isSelected ? '#facc15' : '#0b1017';
-    ctx.stroke();
+
+    if (isHinge) {
+      // Classic engineering hollow pin-hinge symbol!
+      ctx.fillStyle = '#0b1017';
+      ctx.fill();
+      ctx.lineWidth = isHovered || isSelected ? 2.6 : 2.1;
+      ctx.strokeStyle = isSelected ? '#facc15' : '#38bdf8';
+      ctx.stroke();
+    } else {
+      ctx.fillStyle = n.support && n.support !== 'none' ? '#38bdf8' : '#e2e8f0';
+      ctx.fill();
+      ctx.lineWidth = isHovered || isSelected ? 2.2 : 1.4;
+      ctx.strokeStyle = isSelected ? '#facc15' : '#0b1017';
+      ctx.stroke();
+    }
 
     if (showIds || isHovered || isSelected) {
       ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
       ctx.fillStyle = '#94a3b8';
       ctx.textAlign = 'left';
       ctx.textBaseline = 'bottom';
-      ctx.fillText(n.id, sx + 7, sy - 5);
+      ctx.fillText(isHinge ? `${n.id}(铰)` : n.id, sx + 8, sy - 5);
     }
     ctx.restore();
   }
@@ -6473,6 +6747,7 @@ class CanvasEditorController {
       node: 'crosshair',
       member: 'crosshair',
       support: 'pointer',
+      joint: 'pointer',
       delete: 'not-allowed',
     };
     this.canvas.style.cursor = map[this.tool] || 'default';
@@ -6685,6 +6960,24 @@ class CanvasEditorController {
             if (!node) return null;
             node.support = node.support === this.supportBrush ? 'none' : this.supportBrush;
             return { select: { type: 'node', id: node.id } };
+          });
+        }
+        return;
+      }
+
+      // RIGID / HINGE JOINT TOGGLE TOOL
+      if (this.tool === 'joint') {
+        const magNode = this._findMagneticNode(pos.x, pos.y, freshCtx.frameState, freshCtx.deformScale);
+        if (magNode) {
+          this.cb.onMutateBlueprint((bp) => {
+            const node = bp.nodes.find((n) => n.id === magNode.id);
+            if (!node) return null;
+            node.jointType = node.jointType === 'hinge' ? 'rigid' : 'hinge';
+            const modeText = node.jointType === 'hinge' ? '铰接销轴 (M=0 释放弯矩)' : '刚性焊接 (传递弯矩)';
+            return {
+              select: { type: 'node', id: node.id },
+              toast: `节点 ${node.id} 已切换为：${modeText}`,
+            };
           });
         }
         return;
@@ -6973,10 +7266,13 @@ function renderInspectorHtml(frameState, target, viewMode) {
         <div class="kv"><span>名义轴向应力 σ_a</span><strong>${(m.axialStress / 1e6).toFixed(2)} MPa</strong></div>
         ${
           m.tensionOnly
-            ? `<div class="kv"><span>抗弯 / 抗压特性</span><strong>柔性单拉 (M=0, 受压即松弛)</strong></div>`
+            ? `<div class="kv"><span>抗弯 / 抗压特性</span><strong>柔性单拉 (M=0, 受压即松弛)</strong></div>
+               <div class="kv"><span>松弛余长 / 预拉力</span><strong>+${m.slackPct || 0}% / ${m.prestressPct || 0}% Ty</strong></div>`
             : `
               <div class="kv"><span>端弯矩 M₁ / M₂</span><strong>${(m.moment1 / 1000).toFixed(2)} / ${(m.moment2 / 1000).toFixed(2)} kN·m</strong></div>
+              <div class="kv"><span>构件最大弯矩 M_max</span><strong class="text-amber">${((m.maxMoment || 0) / 1000).toFixed(2)} kN·m</strong></div>
               ${Math.abs(m.midMoment || 0) > 100 ? `<div class="kv"><span>跨内荷载点弯矩 M(ξ)</span><strong class="text-amber">${(m.midMoment / 1000).toFixed(2)} kN·m</strong></div>` : ''}
+              <div class="kv"><span>弯矩应力占比</span><strong>${(m.bendingContributionPct || 0).toFixed(1)}% (|M|/My=${((m.bendingUtilization || 0) * 100).toFixed(1)}%)</strong></div>
               <div class="kv"><span>最大组合纤维应力</span><strong>${(m.combinedStress / 1e6).toFixed(2)} MPa</strong></div>
               <div class="kv"><span>欧拉临界屈曲载荷 Pcr</span><strong>${(m.bucklingLoad / 1000).toFixed(1)} kN</strong></div>
             `
@@ -6990,12 +7286,28 @@ function renderInspectorHtml(frameState, target, viewMode) {
   if (target.type === 'node') {
     const n = frameState.nodes.find((x) => x.id === target.id);
     if (!n) return `<div class="empty-hint">节点不存在</div>`;
+    const isHinge = n.jointType === 'hinge';
+    // Compute peak connected member end moment & bending contribution at this node
+    let nodePeakM = 0;
+    let nodeMaxBendPct = 0;
+    for (const m of frameState.members) {
+      if (m.n1 === n.id) {
+        nodePeakM = Math.max(nodePeakM, Math.abs(m.moment1 || 0));
+        nodeMaxBendPct = Math.max(nodeMaxBendPct, m.bendingContributionPct || 0);
+      } else if (m.n2 === n.id) {
+        nodePeakM = Math.max(nodePeakM, Math.abs(m.moment2 || 0));
+        nodeMaxBendPct = Math.max(nodeMaxBendPct, m.bendingContributionPct || 0);
+      }
+    }
     return `
       <div class="probe-header">
         <div class="probe-title"><span>节点 ${n.id}</span></div>
         <span class="badge ${n.support !== 'none' ? 'badge-info' : 'badge-ok'}">${SUPPORT_LABELS[n.support] || n.support}</span>
       </div>
       <div class="probe-kv-list">
+        <div class="kv"><span>节点连接方式</span><strong>${isHinge ? '铰接销轴 (M=0 释放)' : '刚性焊接 (传递弯矩)'}</strong></div>
+        <div class="kv"><span>关联杆端最大弯矩</span><strong class="text-amber">${(nodePeakM / 1000).toFixed(2)} kN·m</strong></div>
+        <div class="kv"><span>相邻构件弯矩占比</span><strong>${nodeMaxBendPct.toFixed(1)}%</strong></div>
         <div class="kv"><span>初始坐标 (x₀, y₀)</span><strong>(${n.x0.toFixed(2)}, ${n.y0.toFixed(2)}) m</strong></div>
         <div class="kv"><span>水平位移 ux</span><strong>${(n.ux * 1000).toFixed(3)} mm</strong></div>
         <div class="kv"><span>竖向位移 uy</span><strong>${(n.uy * 1000).toFixed(3)} mm</strong></div>
@@ -7014,6 +7326,11 @@ function renderInspectorHtml(frameState, target, viewMode) {
             ? `<div class="kv"><span>压头接触力 Fc</span><strong class="text-amber">${(n.contactFy / 1000).toFixed(2)} kN</strong></div>`
             : ''
         }
+      </div>
+      <div class="quick-pos-row" style="margin-top:8px;">
+        <button class="btn-chip" data-toggle-joint-node="${n.id}">
+          ${isHinge ? '切换为刚性焊接节点' : '切换为铰接销轴 (释放弯矩)'}
+        </button>
       </div>
     `;
   }

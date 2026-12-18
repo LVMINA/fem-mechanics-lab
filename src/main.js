@@ -565,6 +565,27 @@ class MechanicsLabApp {
       this._refreshComparePanel();
     });
 
+    // Inspector quick rigid/hinge toggle button
+    document.getElementById('inspector-body').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-toggle-joint-node]');
+      if (!btn) return;
+      const nid = btn.dataset.toggleJointNode;
+      if (this.simPhase !== 'editing') {
+        this._resetToBlueprint({ autoSaveSnapshot: false });
+      }
+      const node = this.blueprint.nodes.find((n) => n.id === nid);
+      if (!node) return;
+      this.history.push(deepClone(this.blueprint));
+      node.jointType = node.jointType === 'hinge' ? 'rigid' : 'hinge';
+      this._reinitBackendFromBlueprint();
+      this._syncAllUi();
+      this._showToast(
+        node.jointType === 'hinge'
+          ? `节点 ${nid} 已改为铰接销轴 (释放弯矩 M=0)`
+          : `节点 ${nid} 已改为刚性焊接 (传递弯矩)`
+      );
+    });
+
     // Compare panel inline ghost toggle & event log click highlight
     document.getElementById('compare-body').addEventListener('change', (e) => {
       if (e.target.id === 'chk-ghost-inline') {
@@ -634,6 +655,9 @@ class MechanicsLabApp {
         this._syncToolButtons();
       } else if (e.key === '5') {
         this.editor.setTool('delete');
+        this._syncToolButtons();
+      } else if (e.key === '6') {
+        this.editor.setTool('joint');
         this._syncToolButtons();
       } else if (e.key === 'Delete' || e.key === 'Backspace') {
         if (this.selectedMemberIds.size > 0 || this.selectedItem) {
@@ -934,6 +958,7 @@ class MechanicsLabApp {
       node: '添加节点：点空白放节点 · 点已有杆件可自动一分为二插节点 · 按住 Alt 临时关网格吸附',
       member: '连续连杆：左键 A→B→C 连续拉杆（磁吸已有节点）· 短按右键或 Esc 断开链条 · 右键拖动平移',
       support: '布置支座：选择下方支座类型后点击节点应用/取消 · 建议桥梁一端用固定铰、一端用滑动支座',
+      joint: '刚/铰节点：点击任意节点在「刚性焊接（传弯矩）」与「铰接销轴（空心圆 · M=0）」间切换，配合「弯矩 M」视图效果最直观',
       delete: '删除模式：点击任意构件或节点直接删除 · Ctrl+Z 随时撤销',
     };
     const tipEl = document.getElementById('canvas-tool-tip');
@@ -1147,6 +1172,10 @@ class MechanicsLabApp {
       titleEl.textContent = '强度利用率 η（组合应力 / 屈服或欧拉屈曲极限）';
       unitEl.textContent = '0% → 100%';
       ticksEl.innerHTML = `<span>0% 轻载</span><span>25%</span><span>50%</span><span>85% 预警</span><span>100% 屈服/失效</span>`;
+    } else if (this.viewMode === 'moment') {
+      titleEl.textContent = '弯矩视图 M（包络面绘于受拉侧 · 按 |M|/My 着色 · 过滤 <5%）';
+      unitEl.textContent = '0% → 100% My';
+      ticksEl.innerHTML = `<span><5% 过滤</span><span>25% My</span><span>50% My</span><span>85% My</span><span>100% My</span>`;
     } else {
       const st = this.backend.getFrameState();
       let maxN = 100;

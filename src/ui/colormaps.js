@@ -48,6 +48,15 @@ const AXIAL_STOPS = [
   { t: 1.0, c: [239, 68, 68] },    // Strong tension (vivid red)
 ];
 
+// Bending Moment Utilization (|M| / My): Cool Neutral Slate -> Pale Ice Blue -> Gold -> Orange -> Red
+const MOMENT_STOPS = [
+  { t: 0.0, c: [82, 96, 113] },    // <5% filtered low moment gray-slate
+  { t: 0.2, c: [56, 189, 248] },   // 20% pale blue
+  { t: 0.5, c: [250, 204, 21] },   // 50% yellow-gold
+  { t: 0.8, c: [251, 146, 60] },   // 80% orange
+  { t: 1.0, c: [239, 68, 68] },    // 100% My crimson
+];
+
 export function getUtilizationColor(member) {
   if (member.status === 'fractured') {
     return '#64748b';
@@ -75,15 +84,52 @@ export function getAxialForceColor(member, maxAbsAxial) {
   return sampleStops(AXIAL_STOPS, t);
 }
 
+export function getMomentColor(member) {
+  if (member.status === 'fractured' || member.tensionOnly) {
+    return '#475569';
+  }
+  const mu = member.bendingUtilization || 0;
+  if (mu < 0.05) {
+    return '#526071'; // <5% noise filtered to neutral cool gray
+  }
+  if (mu > 1.05) {
+    return '#e11d74'; // Elastic bending overload >100% My
+  }
+  return sampleStops(MOMENT_STOPS, mu);
+}
+
+export function getMomentColorAlpha(ratio, alpha = 0.28) {
+  if (ratio > 1.05) return `rgba(225, 29, 116, ${alpha})`;
+  const clamped = Math.max(0, Math.min(1, ratio));
+  for (let i = 0; i < MOMENT_STOPS.length - 1; i++) {
+    const a = MOMENT_STOPS[i];
+    const b = MOMENT_STOPS[i + 1];
+    if (clamped >= a.t && clamped <= b.t) {
+      const f = (clamped - a.t) / Math.max(1e-6, b.t - a.t);
+      return rgbStr(
+        lerp(a.c[0], b.c[0], f),
+        lerp(a.c[1], b.c[1], f),
+        lerp(a.c[2], b.c[2], f),
+        alpha
+      );
+    }
+  }
+  return rgbStr(239, 68, 68, alpha);
+}
+
 export function getMemberDisplayColor(member, viewMode, maxAbsAxial) {
   if (viewMode === 'axial') {
     return getAxialForceColor(member, maxAbsAxial);
+  }
+  if (viewMode === 'moment') {
+    return getMomentColor(member);
   }
   return getUtilizationColor(member);
 }
 
 export function getGradientCss(viewMode) {
-  const stops = viewMode === 'axial' ? AXIAL_STOPS : UTIL_STOPS;
+  const stops =
+    viewMode === 'axial' ? AXIAL_STOPS : viewMode === 'moment' ? MOMENT_STOPS : UTIL_STOPS;
   const parts = stops.map(
     (s) => `rgb(${s.c[0]},${s.c[1]},${s.c[2]}) ${(s.t * 100).toFixed(0)}%`
   );
