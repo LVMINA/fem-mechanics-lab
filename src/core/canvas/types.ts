@@ -37,11 +37,12 @@ export interface CameraState {
 export type HitTarget =
   | { type: 'node'; id: string }
   | { type: 'member'; id: string }
-  | { type: 'bridge-load'; id: string };
+  | { type: 'vehicle'; id: string };
 
 export type SelectionTarget =
   | { type: 'node'; id: string }
-  | { type: 'member'; id: string };
+  | { type: 'member'; id: string }
+  | { type: 'vehicle'; id: string };
 
 export interface MarqueeRect {
   x1: number;
@@ -114,7 +115,9 @@ export interface EditorCallbacks {
   onMutateBlueprint: (mutator: (bp: LabBlueprint) => BlueprintMutationResult | void | null) => void;
   onBeginDragNode: () => void;
   onDragNode: (nodeId: string, wx: number, wy: number) => void;
-  onDragBridgeLoad: (wx: number) => void;
+  onBeginDragVehicle: (vehicleId: string) => void;
+  onDragVehicle: (vehicleId: string, wx: number, shiftSnap: boolean) => void;
+  onEndDragVehicle: () => void;
 }
 
 export type SupportBrush = SupportType;

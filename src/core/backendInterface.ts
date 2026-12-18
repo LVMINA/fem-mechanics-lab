@@ -92,6 +92,7 @@ export interface MemberFrameState {
   maxMoment: number;
   yieldMoment: number;
   interiorLoad: MemberInteriorLoadView | null;
+  interiorLoads: MemberInteriorLoadView[];
   axialStress: number;
   bendingStress: number;
   combinedStress: number;
@@ -122,6 +123,33 @@ export interface ExternalLoadView {
   kind: string;
 }
 
+export type VehicleRuntimeStatus = 'active' | 'disabled' | 'unsupported';
+
+export interface VehicleWheelRuntime {
+  x: number;
+  y: number;
+  force: number;
+  supported: boolean;
+  memberId: string | null;
+}
+
+export interface VehicleRuntimeState {
+  id: string;
+  name: string;
+  weightKn: number;
+  x: number;
+  y: number;
+  tiltRad: number;
+  wheelbase: number;
+  speed: number;
+  currentSpeed: number;
+  moving: boolean;
+  motionMode: 'pingpong' | 'loop' | 'stop';
+  enabled: boolean;
+  status: VehicleRuntimeStatus;
+  wheels: VehicleWheelRuntime[];
+}
+
 export interface BridgeFrameState {
   spanStart: number;
   spanEnd: number;
@@ -132,6 +160,7 @@ export interface BridgeFrameState {
   speed: number;
   direction: number;
   loadFraction: number;
+  vehicles: VehicleRuntimeState[];
 }
 
 export interface PressHistoryPoint {

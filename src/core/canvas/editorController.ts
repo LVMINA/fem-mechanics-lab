@@ -53,7 +53,12 @@ type DragState =
       origCenterX: number;
       origCenterY: number;
     }
-  | { kind: 'bridge-load' }
+  | {
+      kind: 'vehicle';
+      vehicleId: string;
+      startX: number;
+      moved: boolean;
+    }
   | {
       kind: 'node';
       nodeId: string;
@@ -274,10 +279,10 @@ export class CanvasEditorController {
     if (this.dragging) {
       if (this.dragging.kind === 'pan') this.canvas.style.cursor = 'grabbing';
       else if (this.dragging.kind === 'node') this.canvas.style.cursor = 'grabbing';
-      else if (this.dragging.kind === 'bridge-load') this.canvas.style.cursor = 'ew-resize';
+      else if (this.dragging.kind === 'vehicle') this.canvas.style.cursor = 'ew-resize';
       return;
     }
-    if (hoverHit?.type === 'bridge-load') {
+    if (hoverHit?.type === 'vehicle') {
       this.canvas.style.cursor = 'ew-resize';
       return;
     }
@@ -383,9 +388,15 @@ export class CanvasEditorController {
           return;
         }
 
-        // Bridge load carriage drag
-        if (hit?.type === 'bridge-load' && (this.tool === 'select' || !ctx.isEditAllowed)) {
-          this.dragging = { kind: 'bridge-load' };
+        // Bridge vehicle click-select & horizontal deck drag (Shift snaps to 1/4, 1/2, 3/4 span!)
+        if (hit?.type === 'vehicle' && (this.tool === 'select' || !ctx.isEditAllowed)) {
+          this.cb.onSelect({ type: 'vehicle', id: hit.id }, 'replace');
+          this.dragging = {
+            kind: 'vehicle',
+            vehicleId: hit.id,
+            startX: pos.x,
+            moved: false,
+          };
           this._updateCursorStyle();
           this.canvas.setPointerCapture(e.pointerId);
           return;
@@ -611,6 +622,12 @@ export class CanvasEditorController {
               bp.members = bp.members.filter((m) => m.n1 !== freshHit.id && m.n2 !== freshHit.id);
               return { select: null };
             });
+          } else if (freshHit?.type === 'vehicle') {
+            this.cb.onMutateBlueprint((bp) => {
+              if (!Array.isArray(bp.vehicles)) return null;
+              bp.vehicles = bp.vehicles.filter((v) => v.id !== freshHit.id);
+              return { select: null, toast: `已删除负重小车 ${freshHit.id}` };
+            });
           }
         }
       },
@@ -647,8 +664,13 @@ export class CanvasEditorController {
             this.cb.onPreviewChange(this.getPreview());
             return;
           }
-          if (this.dragging.kind === 'bridge-load') {
-            this.cb.onDragBridgeLoad(rawWorld.x);
+          if (this.dragging.kind === 'vehicle') {
+            if (!this.dragging.moved && Math.abs(pos.x - this.dragging.startX) < 3) return;
+            if (!this.dragging.moved) {
+              this.dragging.moved = true;
+              this.cb.onBeginDragVehicle(this.dragging.vehicleId);
+            }
+            this.cb.onDragVehicle(this.dragging.vehicleId, rawWorld.x, e.shiftKey);
             return;
           }
           if (this.dragging.kind === 'node') {
@@ -724,7 +746,7 @@ export class CanvasEditorController {
         }
 
         this._updateCursorStyle(hit);
-        this.cb.onHover(hit && hit.type !== 'bridge-load' ? hit : null);
+        this.cb.onHover(hit);
         if (this.tool === 'node' || this.tool === 'member' || this.tool === 'arc') {
           this.cb.onPreviewChange(this.getPreview());
         }
@@ -768,6 +790,10 @@ export class CanvasEditorController {
 
       if (prevDrag.kind === 'node') {
         this.cb.onPreviewChange(this.getPreview());
+      }
+
+      if (prevDrag.kind === 'vehicle' && prevDrag.moved) {
+        this.cb.onEndDragVehicle();
       }
     };
 

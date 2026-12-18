@@ -97,6 +97,23 @@ export function createEmptyBlueprint(experimentType: ExperimentType = 'bridge'):
     gridStep: 0.5,
     nodes: [],
     members: [],
+    ...(experimentType === 'bridge'
+      ? {
+          vehicles: [
+            {
+              id: 'V1',
+              name: '1号车',
+              weightKn: 280,
+              x: 3.0,
+              wheelbase: 0,
+              speed: 1.6,
+              moving: false,
+              motionMode: 'pingpong',
+              enabled: true,
+            },
+          ],
+        }
+      : {}),
     config:
       experimentType === 'bridge'
         ? {

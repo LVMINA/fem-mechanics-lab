@@ -4,7 +4,7 @@ import { MATERIAL_LIST } from '../core/materials';
 import { useEditorStore, type EditTool } from '../stores/editorStore';
 import { useTelemetryStore } from '../stores/telemetryStore';
 import { labController } from '../bridge/labController';
-import type { SupportType } from '../core/schema';
+import type { SupportType, VehicleMotionMode } from '../core/schema';
 
 const editorStore = useEditorStore();
 const telemetryStore = useTelemetryStore();
@@ -12,6 +12,54 @@ const telemetryStore = useTelemetryStore();
 // Loading card supports collapse/expand to free vertical space
 const loadingCollapsed = ref(false);
 const materialListRef = ref<HTMLElement | null>(null);
+const expandedVehicleId = ref<string | null>(null);
+
+watch(
+  () => editorStore.selectedVehicleId,
+  (vid) => {
+    if (vid) expandedVehicleId.value = vid;
+  }
+);
+
+watch(
+  () => editorStore.vehicles,
+  (list) => {
+    if (!list || list.length === 0) {
+      expandedVehicleId.value = null;
+      return;
+    }
+    if (!expandedVehicleId.value || !list.some((v) => v.id === expandedVehicleId.value)) {
+      expandedVehicleId.value = editorStore.selectedVehicleId || list[0].id;
+    }
+  },
+  { immediate: true }
+);
+
+function toggleVehicleExpand(vehicleId: string): void {
+  if (expandedVehicleId.value === vehicleId) {
+    expandedVehicleId.value = null;
+  } else {
+    expandedVehicleId.value = vehicleId;
+    labController.selectVehicle(vehicleId);
+  }
+}
+
+function vehicleSpanPct(x: number): number {
+  const span = Math.max(1e-6, editorStore.spanEnd - editorStore.spanStart);
+  return Math.round(((x - editorStore.spanStart) / span) * 100);
+}
+
+function vehicleMotionIcon(mode: VehicleMotionMode): string {
+  if (mode === 'loop') return '↻';
+  if (mode === 'stop') return '→|';
+  return '⇄';
+}
+
+const motionModeOptions: Array<{ id: VehicleMotionMode; label: string }> = [
+  { id: 'pingpong', label: '往返' },
+  { id: 'loop', label: '循环' },
+  { id: 'stop', label: '到端停' },
+];
 
 // Keep currently active material row visible inside the bounded scroll container
 watch(
@@ -422,99 +470,245 @@ function onSliderEnd(): void {
       <div class="panel-header collapsible-header" @click="loadingCollapsed = !loadingCollapsed">
         <h3 id="exp-ctrl-title">
           <span class="collapse-chevron">▾</span>
-          {{ editorStore.scene === 'press' ? '3. 压机位移加载控制' : '3. 桥梁载荷布置' }}
+          {{ editorStore.scene === 'press' ? '3. 压机位移加载控制' : '3. 负重小车与载荷' }}
         </h3>
         <span class="pill-muted mono">
-          {{ editorStore.scene === 'press' ? `${editorStore.pressSpeedMmS} mm/s` : `${editorStore.loadForceKn} kN` }}
+          {{
+            editorStore.scene === 'press'
+              ? `${editorStore.pressSpeedMmS} mm/s`
+              : `${editorStore.vehicles.length}辆 · ${editorStore.totalVehicleWeightKn} kN`
+          }}
         </span>
       </div>
 
       <div class="panel-body">
-        <!-- Bridge Controls -->
+        <!-- Bridge Multi-Vehicle Controls -->
         <div v-if="editorStore.scene === 'bridge'" id="bridge-controls">
-          <div class="form-row">
-            <div class="label-split">
-              <label for="rng-bridge-force">集中载荷大小 P</label>
-              <span id="lbl-bridge-force" class="mono">{{ editorStore.loadForceKn }} kN</span>
-            </div>
-            <input
-              id="rng-bridge-force"
-              type="range"
-              min="0"
-              max="1400"
-              step="10"
-              :value="editorStore.loadForceKn"
-              @pointerdown="onSliderStart"
-              @focus="onSliderStart"
-              @input="labController.setBridgeForce(Number(($event.target as HTMLInputElement).value))"
-              @change="onSliderEnd"
-            />
+          <div class="vehicle-toolbar">
+            <button
+              id="btn-add-vehicle"
+              class="btn-chip btn-accent-chip"
+              @click="labController.addVehicle()"
+            >
+              + 添加小车
+            </button>
+            <button
+              v-if="editorStore.vehicles.length > 0"
+              id="btn-clear-vehicles"
+              class="btn-chip btn-danger-chip"
+              title="清空全部负重小车，进入纯自重 (0 kN) 工况"
+              @click="labController.clearVehicles()"
+            >
+              清空
+            </button>
           </div>
 
-          <div class="form-row">
-            <div class="label-split">
-              <label for="rng-bridge-x">载荷水平位置 x</label>
-              <span id="lbl-bridge-x" class="mono">
-                {{ editorStore.loadX.toFixed(2) }} m ({{ bridgeLoadPct }}%)
-              </span>
-            </div>
-            <input
-              id="rng-bridge-x"
-              type="range"
-              :min="editorStore.spanStart"
-              :max="Math.max(editorStore.spanStart + 1, editorStore.spanEnd)"
-              step="0.1"
-              :value="editorStore.loadX"
-              @pointerdown="onSliderStart"
-              @focus="onSliderStart"
-              @input="labController.setBridgeLoadX(Number(($event.target as HTMLInputElement).value))"
-              @change="onSliderEnd"
-            />
-            <div class="quick-pos-row">
-              <button class="btn-chip" data-bridge-frac="0.25" @click="labController.setBridgeLoadFraction(0.25)">
-                1/4 跨 (A)
-              </button>
-              <button class="btn-chip" data-bridge-frac="0.50" @click="labController.setBridgeLoadFraction(0.50)">
-                1/2 跨 (B)
-              </button>
-              <button class="btn-chip" data-bridge-frac="0.75" @click="labController.setBridgeLoadFraction(0.75)">
-                3/4 跨
-              </button>
+          <div v-if="editorStore.vehicles.length === 0" class="vehicle-empty-hint">
+            当前 0 辆小车（纯自重工况 · 外载 0 kN）。点击上方「+ 添加小车」可添加一辆或多辆负重车。
+          </div>
+
+          <div v-else class="vehicle-list">
+            <div
+              v-for="v in editorStore.vehicles"
+              :key="v.id"
+              class="vehicle-item"
+              :class="{
+                selected: editorStore.selectedVehicleId === v.id,
+                expanded: expandedVehicleId === v.id,
+                disabled: !v.enabled,
+                unsupported: telemetryStore.vehicleStatuses[v.id] === 'unsupported',
+              }"
+              :data-vehicle-id="v.id"
+            >
+              <div class="vehicle-row-head" @click="toggleVehicleExpand(v.id)">
+                <input
+                  type="checkbox"
+                  class="vehicle-enable-chk"
+                  :checked="v.enabled"
+                  title="启用或停用该小车"
+                  @click.stop
+                  @change="
+                    labController.updateVehicle(
+                      v.id,
+                      { enabled: ($event.target as HTMLInputElement).checked },
+                      true
+                    )
+                  "
+                />
+                <span class="vehicle-name">{{ v.name }}</span>
+                <span class="vehicle-meta mono">
+                  {{ v.weightKn.toFixed(0) }}kN · x={{ v.x.toFixed(1) }}m
+                </span>
+                <span
+                  v-if="telemetryStore.vehicleStatuses[v.id] === 'unsupported'"
+                  class="vehicle-warn-tag"
+                  title="下方桥面已断裂或超出有效桥面范围，外载已撤除"
+                >
+                  ⚠悬空
+                </span>
+                <span
+                  v-else-if="v.moving && v.enabled"
+                  class="vehicle-move-tag mono"
+                  :title="`移动中 (${v.speed >= 0 ? '+' : ''}${v.speed.toFixed(1)} m/s)`"
+                >
+                  {{ vehicleMotionIcon(v.motionMode) }}
+                </span>
+                <button
+                  class="vehicle-del-btn"
+                  title="删除该小车"
+                  @click.stop="labController.removeVehicle(v.id)"
+                >
+                  ✕
+                </button>
+              </div>
+
+              <!-- Expanded Inline Editor -->
+              <div v-if="expandedVehicleId === v.id" class="vehicle-editor">
+                <div class="form-row">
+                  <div class="label-split">
+                    <label>车重 W</label>
+                    <span class="mono">{{ v.weightKn.toFixed(0) }} kN</span>
+                  </div>
+                  <input
+                    type="range"
+                    min="0"
+                    max="2000"
+                    step="10"
+                    :value="v.weightKn"
+                    @pointerdown="onSliderStart"
+                    @focus="onSliderStart"
+                    @input="
+                      labController.updateVehicle(
+                        v.id,
+                        { weightKn: Number(($event.target as HTMLInputElement).value) },
+                        false
+                      )
+                    "
+                    @change="onSliderEnd"
+                  />
+                </div>
+
+                <div class="form-row">
+                  <div class="label-split">
+                    <label>中心位置 x</label>
+                    <span class="mono">{{ v.x.toFixed(2) }} m ({{ vehicleSpanPct(v.x) }}%)</span>
+                  </div>
+                  <input
+                    type="range"
+                    :min="editorStore.spanStart"
+                    :max="Math.max(editorStore.spanStart + 1, editorStore.spanEnd)"
+                    step="0.1"
+                    :value="v.x"
+                    @pointerdown="onSliderStart"
+                    @focus="onSliderStart"
+                    @input="
+                      labController.updateVehicle(
+                        v.id,
+                        { x: Number(($event.target as HTMLInputElement).value), moving: false },
+                        false
+                      )
+                    "
+                    @change="onSliderEnd"
+                  />
+                  <div class="quick-pos-row">
+                    <button class="btn-chip" data-bridge-frac="0.25" @click="labController.setVehicleFraction(v.id, 0.25)">
+                      1/4 跨 (A)
+                    </button>
+                    <button class="btn-chip" data-bridge-frac="0.50" @click="labController.setVehicleFraction(v.id, 0.50)">
+                      1/2 跨 (B)
+                    </button>
+                    <button class="btn-chip" data-bridge-frac="0.75" @click="labController.setVehicleFraction(v.id, 0.75)">
+                      3/4 跨
+                    </button>
+                  </div>
+                </div>
+
+                <div class="form-row">
+                  <div class="label-split">
+                    <label>前后轴距 (Wheelbase)</label>
+                    <span class="mono">
+                      {{ v.wheelbase <= 0.01 ? '0 m (单点载)' : `${v.wheelbase.toFixed(1)} m (双轮各50%)` }}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min="0"
+                    max="4.0"
+                    step="0.2"
+                    :value="v.wheelbase"
+                    @pointerdown="onSliderStart"
+                    @focus="onSliderStart"
+                    @input="
+                      labController.updateVehicle(
+                        v.id,
+                        { wheelbase: Number(($event.target as HTMLInputElement).value) },
+                        false
+                      )
+                    "
+                    @change="onSliderEnd"
+                  />
+                </div>
+
+                <div class="checkbox-row">
+                  <label>
+                    <input
+                      type="checkbox"
+                      :checked="v.moving"
+                      @change="
+                        labController.updateVehicle(
+                          v.id,
+                          { moving: ($event.target as HTMLInputElement).checked },
+                          true
+                        )
+                      "
+                    />
+                    <span>启用移动</span>
+                  </label>
+                </div>
+
+                <template v-if="v.moving">
+                  <div class="form-row">
+                    <div class="label-split">
+                      <label>速度 (正右 / 负左)</label>
+                      <span class="mono">
+                        {{ v.speed >= 0 ? `+${v.speed.toFixed(1)}` : v.speed.toFixed(1) }} m/s
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min="-5.0"
+                      max="5.0"
+                      step="0.2"
+                      :value="v.speed"
+                      @pointerdown="onSliderStart"
+                      @focus="onSliderStart"
+                      @input="
+                        labController.updateVehicle(
+                          v.id,
+                          { speed: Number(($event.target as HTMLInputElement).value) },
+                          false
+                        )
+                      "
+                      @change="onSliderEnd"
+                    />
+                  </div>
+                  <div class="quick-pos-row">
+                    <button
+                      v-for="opt in motionModeOptions"
+                      :key="opt.id"
+                      class="btn-chip"
+                      :class="{ 'btn-mode-active': v.motionMode === opt.id }"
+                      @click="labController.updateVehicle(v.id, { motionMode: opt.id }, true)"
+                    >
+                      {{ opt.label }}
+                    </button>
+                  </div>
+                </template>
+              </div>
             </div>
           </div>
 
-          <div class="checkbox-row">
-            <label>
-              <input
-                id="chk-moving-load"
-                type="checkbox"
-                :checked="editorStore.movingLoad"
-                @change="labController.setMovingLoad(($event.target as HTMLInputElement).checked)"
-              />
-              <span>启用移动载荷 (沿桥面往返)</span>
-            </label>
-          </div>
-
-          <div v-if="editorStore.movingLoad" class="form-row" id="row-moving-speed">
-            <div class="label-split">
-              <label for="rng-moving-speed">移动速度</label>
-              <span id="lbl-moving-speed" class="mono">{{ editorStore.movingSpeed.toFixed(2) }} m/s</span>
-            </div>
-            <input
-              id="rng-moving-speed"
-              type="range"
-              min="0.5"
-              max="5.0"
-              step="0.25"
-              :value="editorStore.movingSpeed"
-              @pointerdown="onSliderStart"
-              @focus="onSliderStart"
-              @input="labController.setMovingSpeed(Number(($event.target as HTMLInputElement).value))"
-              @change="onSliderEnd"
-            />
-          </div>
-
-          <div class="checkbox-row">
+          <div class="checkbox-row" style="margin-top: 8px">
             <label>
               <input
                 id="chk-self-weight"
@@ -879,5 +1073,154 @@ function onSliderEnd(): void {
   font-size: 11px;
   color: var(--text-muted);
   line-height: 1.45;
+}
+
+/* Multi-Vehicle Bridge Controls */
+.vehicle-toolbar {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 7px;
+}
+
+.btn-accent-chip {
+  border-color: rgba(56, 189, 248, 0.5) !important;
+  background: rgba(56, 189, 248, 0.14) !important;
+  color: #bae6fd !important;
+  font-weight: 600;
+}
+
+.btn-accent-chip:hover {
+  background: rgba(56, 189, 248, 0.25) !important;
+}
+
+.btn-danger-chip {
+  flex: 0 0 auto !important;
+  padding: 4px 10px !important;
+  border-color: rgba(248, 113, 113, 0.4) !important;
+  color: #fca5a5 !important;
+}
+
+.btn-danger-chip:hover {
+  background: rgba(239, 68, 68, 0.2) !important;
+}
+
+.vehicle-empty-hint {
+  padding: 8px 9px;
+  border-radius: 5px;
+  background: rgba(9, 13, 19, 0.55);
+  border: 1px dashed var(--border-hi);
+  font-size: 11px;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+.vehicle-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.vehicle-item {
+  border-radius: 6px;
+  background: rgba(9, 13, 19, 0.5);
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+
+.vehicle-item.selected {
+  border-color: var(--accent);
+  background: rgba(56, 189, 248, 0.08);
+}
+
+.vehicle-item.unsupported {
+  border-color: rgba(248, 113, 113, 0.55);
+}
+
+.vehicle-item.disabled .vehicle-name,
+.vehicle-item.disabled .vehicle-meta {
+  opacity: 0.45;
+  text-decoration: line-through;
+}
+
+.vehicle-row-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 6px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.vehicle-row-head:hover {
+  background: rgba(30, 41, 59, 0.45);
+}
+
+.vehicle-enable-chk {
+  margin: 0;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.vehicle-name {
+  font-size: 11px;
+  font-weight: 700;
+  color: #fde68a;
+  flex-shrink: 0;
+}
+
+.vehicle-meta {
+  flex: 1;
+  min-width: 0;
+  font-size: 10.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.vehicle-move-tag {
+  font-size: 10.5px;
+  color: #38bdf8;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.vehicle-warn-tag {
+  font-size: 10px;
+  padding: 1px 4px;
+  border-radius: 3px;
+  background: rgba(239, 68, 68, 0.22);
+  color: #fca5a5;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.vehicle-del-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  cursor: pointer;
+  padding: 1px 4px;
+  border-radius: 3px;
+  flex-shrink: 0;
+}
+
+.vehicle-del-btn:hover {
+  background: rgba(239, 68, 68, 0.22);
+  color: #fca5a5;
+}
+
+.vehicle-editor {
+  padding: 7px 8px 8px;
+  border-top: 1px solid rgba(38, 52, 71, 0.8);
+  background: rgba(11, 16, 23, 0.45);
+}
+
+.btn-mode-active {
+  background: rgba(56, 189, 248, 0.22) !important;
+  border-color: var(--accent) !important;
+  color: #f0f9ff !important;
+  font-weight: 600;
 }
 </style>

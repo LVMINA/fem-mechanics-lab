@@ -1,15 +1,29 @@
 /**
  * Unified Blueprint & Local Save Schema (Pure TypeScript — ZERO Vue imports).
- * Versioned with `schemaVersion: 1` for forward-compatible local `save/*.json` persistence.
+ * Versioned with `schemaVersion: 2` (Multi-Vehicle Bridge Loads) with lossless
+ * backward-compatible migration from `schemaVersion: 1` saves.
  */
 
-export const SCHEMA_VERSION = 1 as const;
+export const SCHEMA_VERSION = 2 as const;
 
 export type ExperimentType = 'bridge' | 'press';
 export type SupportType = 'none' | 'pin' | 'roller' | 'fixed';
 export type JointType = 'rigid' | 'hinge';
 export type SolverMode = 'static' | 'dynamic';
 export type FailureMode = 'elastic' | 'plastic' | 'fracture';
+export type VehicleMotionMode = 'pingpong' | 'loop' | 'stop';
+
+export interface VehicleDef {
+  id: string;
+  name: string;
+  weightKn: number;
+  x: number;
+  wheelbase: number;
+  speed: number;
+  moving: boolean;
+  motionMode: VehicleMotionMode;
+  enabled: boolean;
+}
 
 export interface BlueprintNode {
   id: string;
@@ -35,6 +49,7 @@ export interface BlueprintConfig {
   loadX?: number;
   movingLoad?: boolean;
   movingSpeed?: number;
+  vehicles?: VehicleDef[];
   includeSelfWeight?: boolean;
   solverMode?: SolverMode;
   failureMode?: FailureMode;
@@ -54,6 +69,7 @@ export interface LabBlueprint {
   defaultDeformScale?: number;
   nodes: BlueprintNode[];
   members: BlueprintMember[];
+  vehicles?: VehicleDef[];
   config: BlueprintConfig;
 }
 
@@ -83,13 +99,124 @@ export type SaveValidationResult =
 const VALID_SCENES = new Set<ExperimentType>(['bridge', 'press']);
 const VALID_SUPPORTS = new Set<SupportType>(['none', 'pin', 'roller', 'fixed']);
 const VALID_JOINTS = new Set<JointType>(['rigid', 'hinge']);
+const VALID_MOTION_MODES = new Set<VehicleMotionMode>(['pingpong', 'loop', 'stop']);
 
 function clonePlain<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }
 
+export function normalizeVehicleDef(
+  raw: Partial<VehicleDef> | Record<string, unknown>,
+  index: number,
+  spanStart = 0,
+  spanEnd = 12
+): VehicleDef {
+  const rec = raw as Record<string, unknown>;
+  const id =
+    typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : `V${index + 1}`;
+  const name =
+    typeof rec.name === 'string' && rec.name.trim()
+      ? rec.name.trim().slice(0, 32)
+      : `${index + 1}号车`;
+  const weightRaw = Number(rec.weightKn);
+  const weightKn = Number.isFinite(weightRaw)
+    ? Math.max(0, Math.min(2000, weightRaw))
+    : 300;
+  const xRaw = Number(rec.x);
+  const fallbackX = spanStart + (spanEnd - spanStart) * 0.25;
+  const x = Number.isFinite(xRaw) ? xRaw : fallbackX;
+  const wbRaw = Number(rec.wheelbase);
+  const wheelbase = Number.isFinite(wbRaw) ? Math.max(0, Math.min(6, wbRaw)) : 0;
+  const speedRaw = Number(rec.speed);
+  const speed = Number.isFinite(speedRaw) ? Math.max(-10, Math.min(10, speedRaw)) : 2.0;
+  const moving = Boolean(rec.moving);
+  const motionMode = VALID_MOTION_MODES.has(rec.motionMode as VehicleMotionMode)
+    ? (rec.motionMode as VehicleMotionMode)
+    : 'pingpong';
+  const enabled = rec.enabled !== undefined ? Boolean(rec.enabled) : true;
+
+  return {
+    id,
+    name,
+    weightKn,
+    x,
+    wheelbase,
+    speed,
+    moving,
+    motionMode,
+    enabled,
+  };
+}
+
 /**
- * Wrap a live blueprint into a versioned, immutable `schemaVersion: 1` save envelope.
+ * Migrate legacy v1 single-load bridge config into a canonical `VehicleDef[]` array.
+ * Strictly preserves 0 kN (empty vehicle list) when `loadForceKn === 0`.
+ */
+export function migrateLegacyBridgeVehicles(
+  cfg: BlueprintConfig,
+  spanStart = 0,
+  spanEnd = 12
+): VehicleDef[] {
+  const rawLoad = cfg.loadForceKn !== undefined ? Number(cfg.loadForceKn) : 480;
+  const weightKn = Number.isFinite(rawLoad) ? Math.max(0, Math.min(2000, rawLoad)) : 0;
+  if (weightKn <= 0) return [];
+  const x =
+    cfg.loadX !== undefined && Number.isFinite(Number(cfg.loadX))
+      ? Number(cfg.loadX)
+      : spanStart + (spanEnd - spanStart) * 0.25;
+  const speed =
+    cfg.movingSpeed !== undefined && Number.isFinite(Number(cfg.movingSpeed))
+      ? Number(cfg.movingSpeed)
+      : 2.0;
+  return [
+    {
+      id: 'V1',
+      name: '1号车',
+      weightKn,
+      x,
+      wheelbase: 0,
+      speed,
+      moving: Boolean(cfg.movingLoad),
+      motionMode: 'pingpong',
+      enabled: true,
+    },
+  ];
+}
+
+function inferSpanFromNodes(
+  nodes: BlueprintNode[],
+  members: BlueprintMember[],
+  cfg: BlueprintConfig
+): [number, number] {
+  if (
+    cfg.spanStart !== undefined &&
+    cfg.spanEnd !== undefined &&
+    Number.isFinite(Number(cfg.spanStart)) &&
+    Number.isFinite(Number(cfg.spanEnd)) &&
+    Number(cfg.spanEnd) > Number(cfg.spanStart)
+  ) {
+    return [Number(cfg.spanStart), Number(cfg.spanEnd)];
+  }
+  const deckNodeIds = new Set<string>();
+  for (const m of members) {
+    if (m.isDeck) {
+      deckNodeIds.add(m.n1);
+      deckNodeIds.add(m.n2);
+    }
+  }
+  const spanNodes =
+    deckNodeIds.size >= 2 ? nodes.filter((n) => deckNodeIds.has(n.id)) : nodes;
+  if (spanNodes.length >= 2) {
+    const xs = spanNodes.map((n) => n.x);
+    const minX = Math.min(...xs);
+    const maxX = Math.max(...xs);
+    if (maxX > minX) return [minX, maxX];
+  }
+  return [0, 12];
+}
+
+/**
+ * Wrap a live blueprint into a versioned, immutable `schemaVersion: 2` save envelope.
  */
 export function createSaveEnvelope(name: string, blueprint: LabBlueprint): SaveFileEnvelope {
   const cleanBp = clonePlain(blueprint);
@@ -99,6 +226,15 @@ export function createSaveEnvelope(name: string, blueprint: LabBlueprint): SaveF
     ? cleanBp.experimentType
     : 'bridge';
   cleanBp.experimentType = scene;
+
+  if (scene === 'bridge') {
+    const [spanStart, spanEnd] = inferSpanFromNodes(cleanBp.nodes, cleanBp.members, cleanBp.config || {});
+    if (Array.isArray(cleanBp.vehicles)) {
+      cleanBp.vehicles = cleanBp.vehicles.map((v, i) => normalizeVehicleDef(v, i, spanStart, spanEnd));
+    } else {
+      cleanBp.vehicles = migrateLegacyBridgeVehicles(cleanBp.config || {}, spanStart, spanEnd);
+    }
+  }
 
   return {
     schemaVersion: SCHEMA_VERSION,
@@ -114,7 +250,8 @@ export function createSaveEnvelope(name: string, blueprint: LabBlueprint): SaveF
 }
 
 /**
- * Validate and normalize an untrusted JSON payload into a safe `SaveFileEnvelope`.
+ * Validate and normalize an untrusted JSON payload (supports v1 auto-migration and v2 native)
+ * into a safe canonical `schemaVersion: 2` `SaveFileEnvelope`.
  */
 export function validateAndNormalizeSaveEnvelope(raw: unknown): SaveValidationResult {
   if (!raw || typeof raw !== 'object') {
@@ -122,10 +259,11 @@ export function validateAndNormalizeSaveEnvelope(raw: unknown): SaveValidationRe
   }
 
   const obj = raw as Record<string, unknown>;
-  if (obj.schemaVersion !== SCHEMA_VERSION) {
+  const rawVersion = obj.schemaVersion;
+  if (rawVersion !== 1 && rawVersion !== SCHEMA_VERSION) {
     return {
       ok: false,
-      error: `不支持的存档版本：schemaVersion=${String(obj.schemaVersion)}（当前仅支持 v${SCHEMA_VERSION}）。`,
+      error: `不支持的存档版本：schemaVersion=${String(rawVersion)}（支持 v1 自动迁移与 v${SCHEMA_VERSION}）。`,
     };
   }
 
@@ -195,6 +333,30 @@ export function validateAndNormalizeSaveEnvelope(raw: unknown): SaveValidationRe
       : {};
   cfgRaw.manualStrokeMm = null;
 
+  const [spanStart, spanEnd] = inferSpanFromNodes(nodes, members, cfgRaw);
+  let vehicles: VehicleDef[] | undefined;
+  if (scene === 'bridge') {
+    if (rawVersion === 1) {
+      // Lossless v1 -> v2 migration
+      vehicles = Array.isArray(bpRaw.vehicles)
+        ? (bpRaw.vehicles as Record<string, unknown>[]).map((v, i) =>
+            normalizeVehicleDef(v, i, spanStart, spanEnd)
+          )
+        : migrateLegacyBridgeVehicles(cfgRaw, spanStart, spanEnd);
+    } else if (Array.isArray(bpRaw.vehicles)) {
+      vehicles = (bpRaw.vehicles as Record<string, unknown>[]).map((v, i) =>
+        normalizeVehicleDef(v, i, spanStart, spanEnd)
+      );
+    } else if (Array.isArray(cfgRaw.vehicles)) {
+      vehicles = cfgRaw.vehicles.map((v, i) =>
+        normalizeVehicleDef(v, i, spanStart, spanEnd)
+      );
+    } else {
+      vehicles = migrateLegacyBridgeVehicles(cfgRaw, spanStart, spanEnd);
+    }
+    delete cfgRaw.vehicles;
+  }
+
   const metaRaw = (obj.meta && typeof obj.meta === 'object' ? obj.meta : {}) as Record<string, unknown>;
   const displayName =
     typeof metaRaw.name === 'string' && metaRaw.name.trim()
@@ -219,6 +381,7 @@ export function validateAndNormalizeSaveEnvelope(raw: unknown): SaveValidationRe
         : undefined,
     nodes,
     members,
+    ...(scene === 'bridge' ? { vehicles } : {}),
     config: cfgRaw,
   };
 

@@ -1,5 +1,11 @@
 import { defineStore } from 'pinia';
-import type { ExperimentType, FailureMode, SolverMode, SupportType } from '../core/schema';
+import type {
+  ExperimentType,
+  FailureMode,
+  SolverMode,
+  SupportType,
+  VehicleDef,
+} from '../core/schema';
 
 export type ViewMode = 'utilization' | 'axial' | 'moment';
 export type EditTool = 'select' | 'node' | 'member' | 'arc' | 'support' | 'joint' | 'delete';
@@ -50,7 +56,10 @@ export interface EditorStateSyncPayload {
   propPrestressKnText: string;
   propSectionSummary: string;
 
-  // Bridge loading config
+  // Bridge loading config (Multi-Vehicle System)
+  vehicles: VehicleDef[];
+  selectedVehicleId: string | null;
+  totalVehicleWeightKn: number;
   loadForceKn: number;
   loadX: number;
   spanStart: number;
@@ -115,6 +124,9 @@ export const useEditorStore = defineStore('editor', {
     propPrestressKnText: '0% (0 kN)',
     propSectionSummary: 'A = 72.3 cm² · I = 435 cm⁴',
 
+    vehicles: [] as VehicleDef[],
+    selectedVehicleId: null as string | null,
+    totalVehicleWeightKn: 480,
     loadForceKn: 480,
     loadX: 3.0,
     spanStart: 0,

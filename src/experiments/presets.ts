@@ -71,6 +71,19 @@ export function createBridgePrattBlueprint(): LabBlueprint {
     gridStep: 0.5,
     nodes,
     members,
+    vehicles: [
+      {
+        id: 'V1',
+        name: '1号车',
+        weightKn: 480,
+        x: 3.0,
+        wheelbase: 0,
+        speed: 2.0,
+        moving: false,
+        motionMode: 'pingpong',
+        enabled: true,
+      },
+    ],
     config: {
       loadForceKn: 480,
       loadX: 3.0,
@@ -129,6 +142,19 @@ export function createBridgeArchBlueprint(): LabBlueprint {
     gridStep: 0.5,
     nodes,
     members,
+    vehicles: [
+      {
+        id: 'V1',
+        name: '1号车',
+        weightKn: 420,
+        x: 3.0,
+        wheelbase: 0,
+        speed: 2.0,
+        moving: false,
+        motionMode: 'pingpong',
+        enabled: true,
+      },
+    ],
     config: {
       loadForceKn: 420,
       loadX: 3.0,
@@ -179,6 +205,19 @@ export function createBridgeCableStayedBlueprint(): LabBlueprint {
     gridStep: 0.5,
     nodes,
     members,
+    vehicles: [
+      {
+        id: 'V1',
+        name: '1号车',
+        weightKn: 420,
+        x: 2.5,
+        wheelbase: 0,
+        speed: 2.0,
+        moving: false,
+        motionMode: 'pingpong',
+        enabled: true,
+      },
+    ],
     config: {
       loadForceKn: 420,
       loadX: 2.5,
@@ -242,6 +281,19 @@ export function createBridgeWarrenBlueprint(): LabBlueprint {
     gridStep: 0.5,
     nodes,
     members,
+    vehicles: [
+      {
+        id: 'V1',
+        name: '1号车',
+        weightKn: 420,
+        x: 3.0,
+        wheelbase: 0,
+        speed: 2.0,
+        moving: false,
+        motionMode: 'pingpong',
+        enabled: true,
+      },
+    ],
     config: {
       loadForceKn: 420,
       loadX: 3.0,
@@ -302,6 +354,19 @@ export function createBridgeHoweBlueprint(): LabBlueprint {
     gridStep: 0.5,
     nodes,
     members,
+    vehicles: [
+      {
+        id: 'V1',
+        name: '1号车',
+        weightKn: 420,
+        x: 3.0,
+        wheelbase: 0,
+        speed: 2.0,
+        moving: false,
+        motionMode: 'pingpong',
+        enabled: true,
+      },
+    ],
     config: {
       loadForceKn: 420,
       loadX: 3.0,
@@ -376,6 +441,19 @@ export function createBridgeSuspensionBlueprint(): LabBlueprint {
     gridStep: 0.5,
     nodes,
     members,
+    vehicles: [
+      {
+        id: 'V1',
+        name: '1号车',
+        weightKn: 260,
+        x: 8.0,
+        wheelbase: 0,
+        speed: 2.5,
+        moving: false,
+        motionMode: 'pingpong',
+        enabled: true,
+      },
+    ],
     config: {
       loadForceKn: 260,
       loadX: 8.0,
@@ -436,6 +514,19 @@ export function createBridgeTwinCableStayedBlueprint(): LabBlueprint {
     gridStep: 0.5,
     nodes,
     members,
+    vehicles: [
+      {
+        id: 'V1',
+        name: '1号车',
+        weightKn: 520,
+        x: 8.0,
+        wheelbase: 0,
+        speed: 2.5,
+        moving: false,
+        motionMode: 'pingpong',
+        enabled: true,
+      },
+    ],
     config: {
       loadForceKn: 520,
       loadX: 8.0,
@@ -512,6 +603,19 @@ export function createBridgeLenticularBlueprint(): LabBlueprint {
     gridStep: 0.5,
     nodes,
     members,
+    vehicles: [
+      {
+        id: 'V1',
+        name: '1号车',
+        weightKn: 620,
+        x: 6.0,
+        wheelbase: 0,
+        speed: 2.0,
+        moving: false,
+        motionMode: 'pingpong',
+        enabled: true,
+      },
+    ],
     config: {
       loadForceKn: 620,
       loadX: 6.0,
@@ -592,6 +696,19 @@ export function createBridgeCantileverBlueprint(): LabBlueprint {
     gridStep: 0.5,
     nodes,
     members,
+    vehicles: [
+      {
+        id: 'V1',
+        name: '1号车',
+        weightKn: 650,
+        x: 8.0,
+        wheelbase: 0,
+        speed: 2.5,
+        moving: false,
+        motionMode: 'pingpong',
+        enabled: true,
+      },
+    ],
     config: {
       loadForceKn: 650,
       loadX: 8.0,
@@ -640,6 +757,7 @@ export function createBridgeCatenaryBlueprint(): LabBlueprint {
     gridStep: 0.5,
     nodes,
     members,
+    vehicles: [],
     config: {
       loadForceKn: 0,
       loadX: 6.0,

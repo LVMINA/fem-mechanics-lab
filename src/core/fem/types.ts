@@ -90,7 +90,7 @@ export interface InternalMember {
   moment2: number;
   midMoment: number;
   maxMoment: number;
-  interiorLoad: InteriorBeamLoad | null;
+  interiorLoads: InteriorBeamLoad[];
   axialStress: number;
   bendingStress: number;
   combinedStress: number;

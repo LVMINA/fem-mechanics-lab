@@ -32,7 +32,7 @@ afterEach(() => {
 });
 
 describe('Phase 1 Schema & Local Save Middleware', () => {
-  it('creates and validates schemaVersion=1 save envelope cleanly', () => {
+  it('creates and validates schemaVersion=2 save envelope cleanly', () => {
     const bp = createBridgeCableStayedBlueprint() as unknown as LabBlueprint;
     const envelope = createSaveEnvelope('我的斜拉桥测试', bp);
     expect(envelope.schemaVersion).toBe(SCHEMA_VERSION);
@@ -120,7 +120,7 @@ describe('Phase 1 Schema & Local Save Middleware', () => {
         r.json()
       );
       expect(getOne.ok).toBe(true);
-      expect(getOne.data.schemaVersion).toBe(1);
+      expect(getOne.data.schemaVersion).toBe(SCHEMA_VERSION);
       expect(getOne.data.blueprint.members.length).toBe(bp.members.length);
 
       // 6. DELETE removes file cleanly

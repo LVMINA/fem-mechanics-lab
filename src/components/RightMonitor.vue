@@ -227,6 +227,86 @@ function formatDelta(val: number, unit: string, decimals = 1): string {
           </div>
         </template>
 
+        <!-- Vehicle Probe -->
+        <template v-else-if="telemetryStore.inspectorVehicle">
+          <div class="probe-header">
+            <div class="probe-title">
+              <span
+                class="color-dot"
+                :style="{
+                  background:
+                    telemetryStore.inspectorVehicle.status === 'unsupported'
+                      ? '#ef4444'
+                      : telemetryStore.inspectorVehicle.enabled
+                        ? '#fbbf24'
+                        : '#64748b',
+                }"
+              ></span>
+              <span>
+                负重小车 {{ telemetryStore.inspectorVehicle.name }} ({{ telemetryStore.inspectorVehicle.id }})
+              </span>
+            </div>
+            <span
+              class="badge"
+              :class="
+                telemetryStore.inspectorVehicle.status === 'unsupported'
+                  ? 'badge-critical'
+                  : telemetryStore.inspectorVehicle.enabled
+                    ? 'badge-warn'
+                    : 'badge-info'
+              "
+            >
+              {{
+                telemetryStore.inspectorVehicle.status === 'unsupported'
+                  ? '断桥/悬空撤载'
+                  : telemetryStore.inspectorVehicle.enabled
+                    ? '已加载'
+                    : '已停用'
+              }}
+            </span>
+          </div>
+
+          <div class="probe-kv-list">
+            <div class="kv">
+              <span>总车重 W</span>
+              <strong class="text-amber">{{ telemetryStore.inspectorVehicle.weightKn.toFixed(1) }} kN</strong>
+            </div>
+            <div class="kv">
+              <span>中心位置 x</span>
+              <strong>
+                {{ telemetryStore.inspectorVehicle.x.toFixed(2) }} m ({{ telemetryStore.inspectorVehicle.spanPct }}% 跨)
+              </strong>
+            </div>
+            <div class="kv">
+              <span>轴距 / 轮载分布</span>
+              <strong>
+                {{
+                  telemetryStore.inspectorVehicle.wheelbase <= 0.01
+                    ? '0 m (单点 100%)'
+                    : `${telemetryStore.inspectorVehicle.wheelbase.toFixed(1)} m (双轮各 50%)`
+                }}
+              </strong>
+            </div>
+            <div class="kv">
+              <span>车轮有效支撑</span>
+              <strong>
+                {{ telemetryStore.inspectorVehicle.supportedWheelCount }} /
+                {{ telemetryStore.inspectorVehicle.totalWheelCount }} 轮
+              </strong>
+            </div>
+            <div class="kv">
+              <span>移动状态</span>
+              <strong>
+                {{
+                  telemetryStore.inspectorVehicle.moving
+                    ? `${telemetryStore.inspectorVehicle.currentSpeed >= 0 ? '+' : ''}${telemetryStore.inspectorVehicle.currentSpeed.toFixed(1)} m/s (${telemetryStore.inspectorVehicle.motionMode})`
+                    : '静止'
+                }}
+              </strong>
+            </div>
+          </div>
+        </template>
+
         <!-- Global Summary Overview -->
         <template v-else>
           <div class="probe-summary-grid">

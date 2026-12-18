@@ -116,12 +116,28 @@ export function assembleBeamElement(
     const M1tr = kb * (b11 * dTh1 + b12 * dTh2);
     const M2tr = kb * (b12 * dTh1 + b22 * dTh2);
 
-    const il = el.interiorLoad;
-    const M1phys = el.hinge1 ? 0 : il ? M1tr + il.femM1 : M1tr;
-    const M2phys = el.hinge2 ? 0 : il ? M2tr + il.femM2 : M2tr;
-    const MmidPhys = il
-      ? -(1 - il.xi) * M1phys + il.xi * M2phys + il.q * el.L0 * il.xi * (1 - il.xi)
-      : 0;
+    const loads = el.interiorLoads;
+    let sumFemM1 = 0;
+    let sumFemM2 = 0;
+    for (let k = 0; k < loads.length; k++) {
+      sumFemM1 += loads[k].femM1;
+      sumFemM2 += loads[k].femM2;
+    }
+    const M1phys = el.hinge1 ? 0 : M1tr + sumFemM1;
+    const M2phys = el.hinge2 ? 0 : M2tr + sumFemM2;
+    let MmidPhys = 0;
+    for (let k = 0; k < loads.length; k++) {
+      const xiEval = loads[k].xi;
+      let mAtXi = -(1 - xiEval) * M1phys + xiEval * M2phys;
+      for (let j = 0; j < loads.length; j++) {
+        const lj = loads[j];
+        const a = lj.xi;
+        mAtXi += xiEval <= a ? lj.q * el.L0 * (1 - a) * xiEval : lj.q * el.L0 * a * (1 - xiEval);
+      }
+      if (Math.abs(mAtXi) > Math.abs(MmidPhys)) {
+        MmidPhys = mAtXi;
+      }
+    }
     const MpeakTrial = Math.max(Math.abs(M1phys), Math.abs(M2phys), Math.abs(MmidPhys));
 
     const etaAxial = Ntr >= 0 ? Ntr / Nty : -Ntr / Ncy;
@@ -307,12 +323,28 @@ export function assembleBeamElement(
 
     el.axialForce = N;
     el.shearForce = (M1 + M2) / L;
-    const il = el.interiorLoad;
-    const m1Out = el.hinge1 ? 0 : il ? M1 + il.femM1 : M1;
-    const m2Out = el.hinge2 ? 0 : il ? M2 + il.femM2 : M2;
-    const mMidOut = il
-      ? -(1 - il.xi) * m1Out + il.xi * m2Out + il.q * el.L0 * il.xi * (1 - il.xi)
-      : 0;
+    const loads = el.interiorLoads;
+    let sumFemM1 = 0;
+    let sumFemM2 = 0;
+    for (let k = 0; k < loads.length; k++) {
+      sumFemM1 += loads[k].femM1;
+      sumFemM2 += loads[k].femM2;
+    }
+    const m1Out = el.hinge1 ? 0 : M1 + sumFemM1;
+    const m2Out = el.hinge2 ? 0 : M2 + sumFemM2;
+    let mMidOut = 0;
+    for (let k = 0; k < loads.length; k++) {
+      const xiEval = loads[k].xi;
+      let mAtXi = -(1 - xiEval) * m1Out + xiEval * m2Out;
+      for (let j = 0; j < loads.length; j++) {
+        const lj = loads[j];
+        const a = lj.xi;
+        mAtXi += xiEval <= a ? lj.q * el.L0 * (1 - a) * xiEval : lj.q * el.L0 * a * (1 - xiEval);
+      }
+      if (Math.abs(mAtXi) > Math.abs(mMidOut)) {
+        mMidOut = mAtXi;
+      }
+    }
     const mPeakOut = Math.max(Math.abs(m1Out), Math.abs(m2Out), Math.abs(mMidOut));
 
     el.moment1 = m1Out;

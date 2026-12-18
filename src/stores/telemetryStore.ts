@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia';
-import type { JointType, SupportType } from '../core/schema';
+import type { VehicleRuntimeStatus } from '../core/backendInterface';
+import type { JointType, SupportType, VehicleMotionMode } from '../core/schema';
 
 export interface InspectorMemberTelemetry {
   id: string;
@@ -52,6 +53,23 @@ export interface InspectorNodeTelemetry {
   reactionFyKn: number;
   reactionMzKnm: number;
   contactFyKn: number;
+}
+
+export interface InspectorVehicleTelemetry {
+  id: string;
+  name: string;
+  weightKn: number;
+  x: number;
+  spanPct: number;
+  wheelbase: number;
+  speed: number;
+  currentSpeed: number;
+  moving: boolean;
+  motionMode: VehicleMotionMode;
+  enabled: boolean;
+  status: VehicleRuntimeStatus;
+  supportedWheelCount: number;
+  totalWheelCount: number;
 }
 
 export interface CompareShiftRow {
@@ -121,6 +139,8 @@ export interface TelemetrySnapshotPayload {
   inspectorModeTag: string;
   inspectorMember: InspectorMemberTelemetry | null;
   inspectorNode: InspectorNodeTelemetry | null;
+  inspectorVehicle: InspectorVehicleTelemetry | null;
+  vehicleStatuses: Record<string, VehicleRuntimeStatus>;
   hasBaseline: boolean;
   compareDiff: CompareDiffTelemetry | null;
   pressChart: PressChartTelemetry | null;
@@ -148,6 +168,8 @@ export const useTelemetryStore = defineStore('telemetry', {
     inspectorModeTag: '全局概览',
     inspectorMember: null,
     inspectorNode: null,
+    inspectorVehicle: null,
+    vehicleStatuses: {},
     hasBaseline: false,
     compareDiff: null,
     pressChart: null,

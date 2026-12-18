@@ -200,7 +200,7 @@ export class FemCanvasRenderer {
     }
 
     if (blueprint.experimentType === 'bridge' && frameState?.bridgeState) {
-      this._drawBridgeLoad(ctx, frameState, deformScale);
+      this._drawBridgeVehicles(ctx, frameState, deformScale, hoveredItem, selectedItem);
     }
 
     if (showReactions && frameState) {
@@ -534,7 +534,8 @@ export class FemCanvasRenderer {
     showWarningGlow = true
   ): void {
     const baseWidth = Math.max(3.5, Math.min(13, (m.sizeMm / 100) * 6.4));
-    const pts = this._sampleBeamCurve(n1, n2, deformScale, 12, m.status === 'buckled', m.interiorLoad, m.length0);
+    const loads = m.interiorLoads && m.interiorLoads.length > 0 ? m.interiorLoads : m.interiorLoad ? [m.interiorLoad] : [];
+    const pts = this._sampleBeamCurve(n1, n2, deformScale, 12, m.status === 'buckled', loads, m.length0);
 
     ctx.save();
     ctx.lineCap = 'round';
@@ -608,7 +609,7 @@ export class FemCanvasRenderer {
     deformScale: number,
     segments: number,
     isBuckled: boolean,
-    interiorLoad: MemberInteriorLoadView | null = null,
+    interiorLoads: MemberInteriorLoadView[] = [],
     L0 = 1
   ): Point2D[] {
     const phi0 = Math.atan2(n2.y0 - n1.y0, n2.x0 - n1.x0);
@@ -643,8 +644,10 @@ export class FemCanvasRenderer {
       const h4 = -xi * xi * (1 - xi) * L;
       let vTrans = h2 * th1 + h4 * th2;
 
-      if (interiorLoad && interiorLoad.EI > 1) {
-        const a = interiorLoad.xi;
+      for (let k = 0; k < interiorLoads.length; k++) {
+        const il = interiorLoads[k];
+        if (!il || il.EI <= 1) continue;
+        const a = il.xi;
         const b = 1 - a;
         let shape = 0;
         if (xi <= a) {
@@ -653,7 +656,7 @@ export class FemCanvasRenderer {
           const s = 1 - xi;
           shape = (s * s * a * a * (3 * b - (1 + 2 * b) * s)) / 6;
         }
-        const bubblePhys = -(interiorLoad.q * L0 * L0 * L0 * shape) / interiorLoad.EI;
+        const bubblePhys = -(il.q * L0 * L0 * L0 * shape) / il.EI;
         vTrans += bubblePhys * deformScale;
       }
 
@@ -711,7 +714,13 @@ export class FemCanvasRenderer {
     ctx.save();
     for (const m of members) {
       if (m.status === 'fractured' || m.tensionOnly) continue;
-      if (m.hinge1 && m.hinge2 && !m.interiorLoad) continue;
+      const loads =
+        m.interiorLoads && m.interiorLoads.length > 0
+          ? m.interiorLoads
+          : m.interiorLoad
+            ? [m.interiorLoad]
+            : [];
+      if (m.hinge1 && m.hinge2 && loads.length === 0) continue;
       if ((m.bendingUtilization || 0) < 0.05) continue;
 
       const n1 = nodeMap.get(m.n1);
@@ -732,10 +741,10 @@ export class FemCanvasRenderer {
 
       const mStart = -m.moment1;
       const mEnd = +m.moment2;
-      const il = m.interiorLoad;
       const evalM = (xi: number): number => {
         let val = (1 - xi) * mStart + xi * mEnd;
-        if (il) {
+        for (let k = 0; k < loads.length; k++) {
+          const il = loads[k];
           const a = il.xi;
           const tri = xi <= a ? il.q * m.length0 * (1 - a) * xi : il.q * m.length0 * a * (1 - xi);
           val += tri;
@@ -745,10 +754,11 @@ export class FemCanvasRenderer {
 
       const tList: number[] = [];
       for (let i = 0; i <= samples; i++) tList.push(i / samples);
-      if (il && il.xi > 0.02 && il.xi < 0.98) {
-        tList.push(il.xi);
-        tList.sort((a, b) => a - b);
+      for (let k = 0; k < loads.length; k++) {
+        const a = loads[k].xi;
+        if (a > 0.02 && a < 0.98) tList.push(a);
       }
+      tList.sort((a, b) => a - b);
 
       const basePts: Point2D[] = [];
       const envPts: Point2D[] = [];
@@ -953,60 +963,185 @@ export class FemCanvasRenderer {
     ctx.stroke();
   }
 
-  private _drawBridgeLoad(
+  private _drawBridgeVehicles(
     ctx: CanvasRenderingContext2D,
     frameState: SimulationFrameState,
-    deformScale: number
+    deformScale: number,
+    hoveredItem: RenderState['hoveredItem'],
+    selectedItem: RenderState['selectedItem']
   ): void {
     const b = frameState.bridgeState;
-    if (!b) return;
-    const deckY = this._interpolateDeckVisualY(frameState, b.loadX, deformScale);
-    const sp = this.worldToScreen(b.loadX, deckY);
+    if (!b || !b.vehicles || b.vehicles.length === 0) return;
 
-    ctx.save();
-    const blockW = 34;
-    const blockH = 22;
-    const bx = sp.x - blockW / 2;
-    const by = sp.y - blockH - 6;
+    const spanLen = Math.max(1e-6, b.spanEnd - b.spanStart);
 
-    const arrowTopY = by - 36;
-    ctx.strokeStyle = '#f59e0b';
-    ctx.fillStyle = '#f59e0b';
-    ctx.lineWidth = 3;
-    ctx.beginPath();
-    ctx.moveTo(sp.x, arrowTopY);
-    ctx.lineTo(sp.x, by - 4);
-    ctx.stroke();
+    // Precompute screen positions so nearby vehicles can cleanly stagger label heights without overlap
+    const items = b.vehicles.map((v, idx) => {
+      const hasWB = v.wheelbase > 1e-4;
+      const wxL = hasWB ? v.x - v.wheelbase * 0.5 : v.x - 0.14;
+      const wxR = hasWB ? v.x + v.wheelbase * 0.5 : v.x + 0.14;
+      const wyL = this._interpolateDeckVisualY(frameState, wxL, deformScale);
+      const wyR = this._interpolateDeckVisualY(frameState, wxR, deformScale);
+      const wyC = hasWB
+        ? 0.5 * (wyL + wyR)
+        : this._interpolateDeckVisualY(frameState, v.x, deformScale);
 
-    ctx.beginPath();
-    ctx.moveTo(sp.x, by);
-    ctx.lineTo(sp.x - 6, by - 9);
-    ctx.lineTo(sp.x + 6, by - 9);
-    ctx.closePath();
-    ctx.fill();
+      const spC = this.worldToScreen(v.x, wyC);
+      const spL = this.worldToScreen(wxL, wyL);
+      const spR = this.worldToScreen(wxR, wyR);
+      const tiltScreen = Math.atan2(spR.y - spL.y, Math.max(4, spR.x - spL.x));
+      const clampedTilt = Math.max(-0.48, Math.min(0.48, tiltScreen));
 
-    ctx.fillStyle = 'rgba(245, 158, 11, 0.22)';
-    ctx.strokeStyle = '#fbbf24';
-    ctx.lineWidth = 2;
-    ctx.fillRect(bx, by, blockW, blockH);
-    ctx.strokeRect(bx, by, blockW, blockH);
+      return { v, idx, hasWB, spC, spL, spR, tilt: clampedTilt, labelTier: 0 };
+    });
 
-    ctx.beginPath();
-    ctx.arc(sp.x - 9, sp.y - 3, 3, 0, Math.PI * 2);
-    ctx.arc(sp.x + 9, sp.y - 3, 3, 0, Math.PI * 2);
-    ctx.fillStyle = '#fbbf24';
-    ctx.fill();
+    // Assign vertical label tiers when horizontal distance between vehicles < 74px
+    const sortedByX = items.slice().sort((a, bItem) => a.spC.x - bItem.spC.x);
+    const tierLastX: number[] = [];
+    for (const item of sortedByX) {
+      let assigned = 0;
+      while (assigned < tierLastX.length && item.spC.x - tierLastX[assigned] < 76) {
+        assigned++;
+      }
+      item.labelTier = assigned;
+      tierLastX[assigned] = item.spC.x;
+    }
 
-    const pct = Math.round((b.loadFraction || 0) * 100);
-    ctx.font = '700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
-    ctx.fillStyle = '#fde68a';
-    ctx.textAlign = 'center';
-    ctx.fillText(`${(b.loadForce / 1000).toFixed(0)} kN`, sp.x, arrowTopY - 16);
-    ctx.font = '10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
-    ctx.fillStyle = '#f59e0b';
-    ctx.fillText(`x=${b.loadX.toFixed(2)}m (${pct}%)`, sp.x, arrowTopY - 4);
+    for (const item of items) {
+      const { v, hasWB, spC, spL, spR, tilt, labelTier } = item;
+      const isHovered = hoveredItem?.type === 'vehicle' && hoveredItem.id === v.id;
+      const isSelected = selectedItem?.type === 'vehicle' && selectedItem.id === v.id;
+      const isUnsupported = v.status === 'unsupported';
+      const isDisabled = !v.enabled;
 
-    ctx.restore();
+      const wheelSpanPx = hasWB
+        ? Math.max(20, Math.hypot(spR.x - spL.x, spR.y - spL.y))
+        : 18;
+      const bodyW = Math.max(34, wheelSpanPx + 16);
+      const bodyH = 21;
+      const wheelR = 3.4;
+
+      const strokeCol = isDisabled
+        ? 'rgba(148, 163, 184, 0.45)'
+        : isUnsupported
+          ? '#94a3b8'
+          : isSelected
+            ? '#38bdf8'
+            : '#fbbf24';
+      const fillCol = isDisabled
+        ? 'rgba(100, 116, 139, 0.08)'
+        : isUnsupported
+          ? 'rgba(100, 116, 139, 0.28)'
+          : 'rgba(245, 158, 11, 0.24)';
+      const arrowCol = isDisabled
+        ? 'rgba(148, 163, 184, 0.35)'
+        : isUnsupported
+          ? '#ef4444'
+          : '#f59e0b';
+
+      ctx.save();
+      ctx.translate(spC.x, spC.y);
+      ctx.rotate(tilt);
+
+      if (isDisabled) {
+        ctx.setLineDash([4, 3]);
+      }
+
+      // Selection / hover bounding glow
+      if (isSelected || isHovered) {
+        ctx.save();
+        ctx.setLineDash([]);
+        ctx.strokeStyle = isSelected ? '#ffffff' : 'rgba(226, 232, 240, 0.78)';
+        ctx.lineWidth = isSelected ? 2.2 : 1.5;
+        ctx.strokeRect(-bodyW / 2 - 4, -bodyH - 10, bodyW + 8, bodyH + 12);
+        ctx.restore();
+      }
+
+      // Chassis body
+      const bx = -bodyW / 2;
+      const by = -bodyH - wheelR * 2;
+      ctx.fillStyle = fillCol;
+      ctx.strokeStyle = strokeCol;
+      ctx.lineWidth = isSelected ? 2.3 : 1.9;
+      ctx.fillRect(bx, by, bodyW, bodyH);
+      ctx.strokeRect(bx, by, bodyW, bodyH);
+
+      // Subtle directional nose indicator if moving
+      if (v.moving && !isDisabled && !isUnsupported && Math.abs(v.currentSpeed) > 1e-3) {
+        const dir = v.currentSpeed >= 0 ? 1 : -1;
+        ctx.fillStyle = strokeCol;
+        ctx.beginPath();
+        ctx.moveTo(dir * (bodyW / 2 - 4), by + bodyH * 0.5);
+        ctx.lineTo(dir * (bodyW / 2 - 10), by + bodyH * 0.5 - 4);
+        ctx.lineTo(dir * (bodyW / 2 - 10), by + bodyH * 0.5 + 4);
+        ctx.closePath();
+        ctx.fill();
+      }
+
+      // Wheels seated cleanly on deformed deck
+      ctx.setLineDash([]);
+      const wheelOffset = wheelSpanPx * 0.5;
+      ctx.fillStyle = isDisabled ? 'rgba(148, 163, 184, 0.5)' : isUnsupported ? '#94a3b8' : '#fbbf24';
+      ctx.beginPath();
+      ctx.arc(-wheelOffset, -wheelR, wheelR, 0, Math.PI * 2);
+      ctx.arc(wheelOffset, -wheelR, wheelR, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Wheelbase axle link when wheelbase > 0
+      if (hasWB) {
+        ctx.strokeStyle = strokeCol;
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.moveTo(-wheelOffset, -wheelR);
+        ctx.lineTo(wheelOffset, -wheelR);
+        ctx.stroke();
+      }
+
+      ctx.restore();
+
+      // Vertical load arrow(s) & non-overlapping upright label
+      ctx.save();
+      const labelLift = labelTier * 30;
+      const arrowBaseY = spC.y - bodyH - 9;
+      const arrowTopY = arrowBaseY - 26 - labelLift;
+
+      if (!isDisabled && !isUnsupported && v.weightKn > 0) {
+        ctx.strokeStyle = arrowCol;
+        ctx.fillStyle = arrowCol;
+        ctx.lineWidth = 2.6;
+        ctx.beginPath();
+        ctx.moveTo(spC.x, arrowTopY);
+        ctx.lineTo(spC.x, arrowBaseY - 3);
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.moveTo(spC.x, arrowBaseY + 1);
+        ctx.lineTo(spC.x - 5.5, arrowBaseY - 7.5);
+        ctx.lineTo(spC.x + 5.5, arrowBaseY - 7.5);
+        ctx.closePath();
+        ctx.fill();
+      }
+
+      const pct = Math.round(((v.x - b.spanStart) / spanLen) * 100);
+      const topLine = isUnsupported
+        ? `${v.name} ⚠悬空撤载`
+        : isDisabled
+          ? `${v.name} (停用)`
+          : `${v.name} · ${v.weightKn.toFixed(0)} kN`;
+      const subLine = hasWB
+        ? `x=${v.x.toFixed(2)}m (${pct}%) · 轴距${v.wheelbase.toFixed(1)}m`
+        : `x=${v.x.toFixed(2)}m (${pct}%)`;
+
+      ctx.textAlign = 'center';
+      ctx.font = '700 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+      ctx.fillStyle = isUnsupported ? '#fca5a5' : isDisabled ? '#94a3b8' : '#fde68a';
+      ctx.fillText(topLine, spC.x, arrowTopY - 14);
+      ctx.font = '9.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+      ctx.fillStyle = isUnsupported ? '#f87171' : isDisabled ? '#64748b' : '#f59e0b';
+      ctx.fillText(subLine, spC.x, arrowTopY - 3);
+
+      ctx.restore();
+    }
   }
 
   _interpolateDeckVisualY(
@@ -1044,15 +1179,23 @@ export class FemCanvasRenderer {
           const trueChordRot = Math.atan2(Math.sin(phiTrue - phi0), Math.cos(phiTrue - phi0));
           const th1 = Math.max(-0.28, Math.min(0.28, Math.atan2(Math.sin(left.rz - trueChordRot), Math.cos(left.rz - trueChordRot)) * Math.min(deformScale, 15)));
           const th2 = Math.max(-0.28, Math.min(0.28, Math.atan2(Math.sin(right.rz - trueChordRot), Math.cos(right.rz - trueChordRot)) * Math.min(deformScale, 15)));
+          const loads =
+            m.interiorLoads && m.interiorLoads.length > 0
+              ? m.interiorLoads
+              : m.interiorLoad
+                ? [m.interiorLoad]
+                : [];
           const evalV = (t: number): number => {
             let v = (t * (1 - t) * (1 - t) * th1 - t * t * (1 - t) * th2) * L;
-            if (m.interiorLoad && m.interiorLoad.EI > 1) {
-              const a = n1.x0 <= n2.x0 ? m.interiorLoad.xi : 1 - m.interiorLoad.xi;
+            for (let li = 0; li < loads.length; li++) {
+              const il = loads[li];
+              if (!il || il.EI <= 1) continue;
+              const a = n1.x0 <= n2.x0 ? il.xi : 1 - il.xi;
               const b = 1 - a;
               const shape = t <= a
                 ? (t * t * b * b * (3 * a - (1 + 2 * a) * t)) / 6
                 : ((1 - t) * (1 - t) * a * a * (3 * b - (1 + 2 * b) * (1 - t))) / 6;
-              v += -(Math.abs(m.interiorLoad.q) * m.length0 * m.length0 * m.length0 * shape) / m.interiorLoad.EI * deformScale;
+              v += -(Math.abs(il.q) * m.length0 * m.length0 * m.length0 * shape) / il.EI * deformScale;
             }
             return v;
           };

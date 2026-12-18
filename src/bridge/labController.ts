@@ -31,12 +31,16 @@ import {
 import { BlueprintHistoryStack } from '../core/history';
 import {
   createSaveEnvelope,
+  migrateLegacyBridgeVehicles,
+  normalizeVehicleDef,
   type ExperimentType,
   type FailureMode,
   type LabBlueprint,
   type SaveFileEnvelope,
   type SolverMode,
   type SupportType,
+  type VehicleDef,
+  type VehicleMotionMode,
 } from '../core/schema';
 import type {
   EditTool,
@@ -48,8 +52,10 @@ import type {
   FailureEventTelemetry,
   InspectorMemberTelemetry,
   InspectorNodeTelemetry,
+  InspectorVehicleTelemetry,
   TelemetrySnapshotPayload,
 } from '../stores/telemetryStore';
+import type { VehicleRuntimeStatus } from '../core/backendInterface';
 
 const FIXED_DT = 1 / 60; // Strict fixed physical timestep (decoupled from playback speed!)
 const TELEMETRY_INTERVAL_MS = 55; // ~18 Hz throttled read-only telemetry push while running
@@ -129,6 +135,7 @@ class LabController {
   private editorPreview: EditorPreview | null = null;
   private baselineSnapshot: RunSnapshot | null = null;
   private pendingSliderSnapshot: LabBlueprint | null = null;
+  private pendingVehicleDragSnapshot: LabBlueprint | null = null;
   private modalBlocked = false;
 
   private newMemberDefaults = {
@@ -266,19 +273,24 @@ class LabController {
           this.pushEditorState();
           this.pushTelemetryNow();
         },
-        onDragBridgeLoad: (wx: number) => {
-          if (this.experimentType !== 'bridge') return;
-          const spanStart = this.blueprint.config.spanStart ?? 0;
-          const spanEnd = this.blueprint.config.spanEnd ?? 12;
-          const clamped = Math.round(Math.max(spanStart, Math.min(spanEnd, wx)) * 20) / 20;
-          this.blueprint.config.loadX = clamped;
-          this.blueprint.config.movingLoad = false;
-          this.backend.updateRuntimeConfig({ loadX: clamped, movingLoad: false });
-          if (this.simPhase === 'paused') {
-            for (let i = 0; i < 6; i++) this.backend.step(FIXED_DT);
-          }
+        onBeginDragVehicle: (vehicleId: string) => {
+          this.pendingVehicleDragSnapshot = deepClone(this.blueprint);
+          this.selectedItem = { type: 'vehicle', id: vehicleId };
+          this.selectedMemberIds.clear();
           this.pushEditorState();
-          this.pushTelemetryNow();
+        },
+        onDragVehicle: (vehicleId: string, wx: number, shiftSnap: boolean) => {
+          this.dragVehiclePosition(vehicleId, wx, shiftSnap);
+        },
+        onEndDragVehicle: () => {
+          if (this.pendingVehicleDragSnapshot) {
+            const before = this.pendingVehicleDragSnapshot;
+            this.pendingVehicleDragSnapshot = null;
+            if (JSON.stringify(before) !== JSON.stringify(this.blueprint)) {
+              this.history.push(before);
+              this.pushEditorState();
+            }
+          }
         },
       })
     );
@@ -515,6 +527,35 @@ class LabController {
     this.pushTelemetryNow();
   }
 
+  private _ensureBridgeVehicles(): VehicleDef[] {
+    const spanStart = this.blueprint.config.spanStart ?? 0;
+    const spanEnd = this.blueprint.config.spanEnd ?? 12;
+    if (!Array.isArray(this.blueprint.vehicles)) {
+      this.blueprint.vehicles = migrateLegacyBridgeVehicles(
+        this.blueprint.config || {},
+        spanStart,
+        spanEnd
+      );
+    }
+    return this.blueprint.vehicles;
+  }
+
+  private _syncLegacyConfigFromVehicles(): void {
+    if (this.blueprint.experimentType !== 'bridge') return;
+    const vehicles = this._ensureBridgeVehicles();
+    const enabled = vehicles.filter((v) => v.enabled);
+    const totalKn = enabled.reduce((sum, v) => sum + Math.max(0, v.weightKn), 0);
+    const first = enabled[0] || vehicles[0] || null;
+    this.blueprint.config.loadForceKn = totalKn;
+    if (first) {
+      this.blueprint.config.loadX = first.x;
+      this.blueprint.config.movingLoad = enabled.some((v) => v.moving);
+      this.blueprint.config.movingSpeed = Math.abs(first.speed);
+    } else {
+      this.blueprint.config.movingLoad = false;
+    }
+  }
+
   private _reinitBackendFromBlueprint(): void {
     if (this.blueprint.experimentType === 'bridge' && this.blueprint.nodes.length >= 2) {
       const deckNodeIds = new Set<string>();
@@ -529,15 +570,18 @@ class LabController {
           ? this.blueprint.nodes.filter((n) => deckNodeIds.has(n.id))
           : this.blueprint.nodes;
       const xs = spanNodes.map((n) => n.x);
-      this.blueprint.config.spanStart = Math.min(...xs);
-      this.blueprint.config.spanEnd = Math.max(...xs);
-      this.blueprint.config.loadX = Math.max(
-        this.blueprint.config.spanStart,
-        Math.min(
-          this.blueprint.config.spanEnd,
-          this.blueprint.config.loadX ?? this.blueprint.config.spanStart
-        )
-      );
+      const spanStart = Math.min(...xs);
+      const spanEnd = Math.max(...xs);
+      this.blueprint.config.spanStart = spanStart;
+      this.blueprint.config.spanEnd = spanEnd;
+      const vehicles = this._ensureBridgeVehicles();
+      for (const v of vehicles) {
+        v.x = Math.max(spanStart, Math.min(spanEnd, v.x));
+      }
+      this._syncLegacyConfigFromVehicles();
+    } else if (this.blueprint.experimentType === 'bridge') {
+      this._ensureBridgeVehicles();
+      this._syncLegacyConfigFromVehicles();
     }
     this.backend.initialize(this.blueprint, this.blueprint.config);
   }
@@ -819,6 +863,8 @@ class LabController {
       this.pushEditorState();
       this.pushTelemetryNow();
       this._showToast(`已删除节点 ${nid} 及其相连构件`);
+    } else if (this.selectedItem?.type === 'vehicle') {
+      this.removeVehicle(this.selectedItem.id);
     }
   }
 
@@ -917,17 +963,184 @@ class LabController {
     this.pushEditorState();
   }
 
-  setBridgeForce(valKn: number): void {
-    this.blueprint.config.loadForceKn = valKn;
-    this.backend.updateRuntimeConfig({ loadForceKn: valKn });
+  // --- Multi-Vehicle Bridge Load Controls ---
+
+  private _nextVehicleId(vehicles: VehicleDef[]): { id: string; num: number } {
+    let maxN = 0;
+    for (const v of vehicles) {
+      const m = /^V(\d+)$/.exec(v.id);
+      if (m) maxN = Math.max(maxN, Number(m[1]));
+    }
+    const next = maxN + 1;
+    return { id: `V${next}`, num: next };
+  }
+
+  selectVehicle(vehicleId: string | null): void {
+    if (!vehicleId) {
+      if (this.selectedItem?.type === 'vehicle') {
+        this.selectedItem = null;
+      }
+    } else {
+      this.selectedMemberIds.clear();
+      this.selectedItem = { type: 'vehicle', id: vehicleId };
+    }
     this.pushEditorState();
     this.pushTelemetryNow();
   }
 
-  setBridgeLoadX(x: number): void {
-    this.blueprint.config.loadX = x;
-    this.blueprint.config.movingLoad = false;
-    this.backend.updateRuntimeConfig({ loadX: x, movingLoad: false });
+  addVehicle(): void {
+    if (this.experimentType !== 'bridge') return;
+    const vehicles = this._ensureBridgeVehicles();
+    this.history.push(deepClone(this.blueprint));
+
+    const spanStart = this.blueprint.config.spanStart ?? 0;
+    const spanEnd = this.blueprint.config.spanEnd ?? 12;
+    const spanLen = Math.max(1, spanEnd - spanStart);
+    const { id, num } = this._nextVehicleId(vehicles);
+
+    // Pick a clean non-overlapping starting fraction (1/4, 3/4, 1/2, 1/3, 2/3...)
+    const candidateFracs = [0.25, 0.75, 0.5, 0.35, 0.65, 0.15, 0.85];
+    let spawnX = spanStart + spanLen * 0.5;
+    for (const frac of candidateFracs) {
+      const cx = Math.round((spanStart + spanLen * frac) * 20) / 20;
+      if (vehicles.every((v) => Math.abs(v.x - cx) >= 1.2)) {
+        spawnX = cx;
+        break;
+      }
+    }
+
+    const newVeh = normalizeVehicleDef(
+      {
+        id,
+        name: `${num}号车`,
+        weightKn: 320,
+        x: spawnX,
+        wheelbase: 1.6,
+        speed: vehicles.length % 2 === 1 ? -2.0 : 2.0,
+        moving: false,
+        motionMode: 'pingpong',
+        enabled: true,
+      },
+      vehicles.length,
+      spanStart,
+      spanEnd
+    );
+    vehicles.push(newVeh);
+    this._syncLegacyConfigFromVehicles();
+    this.backend.updateRuntimeConfig({ vehicles: deepClone(vehicles) });
+    this.selectedMemberIds.clear();
+    this.selectedItem = { type: 'vehicle', id: newVeh.id };
+    if (this.simPhase === 'paused') {
+      for (let i = 0; i < 6; i++) this.backend.step(FIXED_DT);
+    }
+    this.pushEditorState();
+    this.pushTelemetryNow();
+    this._showToast(`已添加 ${newVeh.name} (${newVeh.weightKn} kN @ x=${newVeh.x.toFixed(1)}m)`);
+  }
+
+  duplicateVehicle(vehicleId: string): void {
+    if (this.experimentType !== 'bridge') return;
+    const vehicles = this._ensureBridgeVehicles();
+    const src = vehicles.find((v) => v.id === vehicleId);
+    if (!src) return;
+    this.history.push(deepClone(this.blueprint));
+
+    const spanStart = this.blueprint.config.spanStart ?? 0;
+    const spanEnd = this.blueprint.config.spanEnd ?? 12;
+    const { id, num } = this._nextVehicleId(vehicles);
+    const offset = src.x + 2.0 <= spanEnd ? 2.0 : -2.0;
+    const copy: VehicleDef = {
+      ...deepClone(src),
+      id,
+      name: `${num}号车`,
+      x: Math.round(Math.max(spanStart, Math.min(spanEnd, src.x + offset)) * 20) / 20,
+    };
+    vehicles.push(copy);
+    this._syncLegacyConfigFromVehicles();
+    this.backend.updateRuntimeConfig({ vehicles: deepClone(vehicles) });
+    this.selectedMemberIds.clear();
+    this.selectedItem = { type: 'vehicle', id: copy.id };
+    this.pushEditorState();
+    this.pushTelemetryNow();
+    this._showToast(`已复制生成 ${copy.name}`);
+  }
+
+  removeVehicle(vehicleId: string): void {
+    if (this.experimentType !== 'bridge') return;
+    const vehicles = this._ensureBridgeVehicles();
+    const target = vehicles.find((v) => v.id === vehicleId);
+    if (!target) return;
+    this.history.push(deepClone(this.blueprint));
+    this.blueprint.vehicles = vehicles.filter((v) => v.id !== vehicleId);
+    if (this.selectedItem?.type === 'vehicle' && this.selectedItem.id === vehicleId) {
+      this.selectedItem =
+        this.blueprint.vehicles.length > 0
+          ? { type: 'vehicle', id: this.blueprint.vehicles[0].id }
+          : null;
+    }
+    this._syncLegacyConfigFromVehicles();
+    this.backend.updateRuntimeConfig({ vehicles: deepClone(this.blueprint.vehicles) });
+    if (this.simPhase === 'paused') {
+      for (let i = 0; i < 6; i++) this.backend.step(FIXED_DT);
+    }
+    this.pushEditorState();
+    this.pushTelemetryNow();
+    this._showToast(`已删除 ${target.name}（Ctrl+Z 可撤销）`);
+  }
+
+  clearVehicles(): void {
+    if (this.experimentType !== 'bridge') return;
+    const vehicles = this._ensureBridgeVehicles();
+    if (vehicles.length === 0) return;
+    this.history.push(deepClone(this.blueprint));
+    this.blueprint.vehicles = [];
+    if (this.selectedItem?.type === 'vehicle') {
+      this.selectedItem = null;
+    }
+    this._syncLegacyConfigFromVehicles();
+    this.backend.updateRuntimeConfig({ vehicles: [] });
+    if (this.simPhase === 'paused') {
+      for (let i = 0; i < 6; i++) this.backend.step(FIXED_DT);
+    }
+    this.pushEditorState();
+    this.pushTelemetryNow();
+    this._showToast('已清空所有负重小车（当前为纯自重工况 0 kN）');
+  }
+
+  updateVehicle(
+    vehicleId: string,
+    patch: Partial<VehicleDef>,
+    recordHistory = false
+  ): void {
+    if (this.experimentType !== 'bridge') return;
+    const vehicles = this._ensureBridgeVehicles();
+    const v = vehicles.find((item) => item.id === vehicleId);
+    if (!v) return;
+    if (recordHistory) {
+      this.history.push(deepClone(this.blueprint));
+    }
+    const spanStart = this.blueprint.config.spanStart ?? 0;
+    const spanEnd = this.blueprint.config.spanEnd ?? 12;
+
+    if (patch.name !== undefined) v.name = patch.name.trim().slice(0, 32) || v.name;
+    if (patch.weightKn !== undefined) {
+      v.weightKn = Math.max(0, Math.min(2000, Number(patch.weightKn) || 0));
+    }
+    if (patch.x !== undefined) {
+      v.x = Math.round(Math.max(spanStart, Math.min(spanEnd, Number(patch.x))) * 20) / 20;
+    }
+    if (patch.wheelbase !== undefined) {
+      v.wheelbase = Math.round(Math.max(0, Math.min(6, Number(patch.wheelbase) || 0)) * 10) / 10;
+    }
+    if (patch.speed !== undefined) {
+      v.speed = Math.round(Math.max(-10, Math.min(10, Number(patch.speed) || 0)) * 10) / 10;
+    }
+    if (patch.moving !== undefined) v.moving = Boolean(patch.moving);
+    if (patch.motionMode !== undefined) v.motionMode = patch.motionMode as VehicleMotionMode;
+    if (patch.enabled !== undefined) v.enabled = Boolean(patch.enabled);
+
+    this._syncLegacyConfigFromVehicles();
+    this.backend.updateRuntimeConfig({ vehicles: deepClone(vehicles) });
     if (this.simPhase === 'paused') {
       for (let i = 0; i < 6; i++) this.backend.step(FIXED_DT);
     }
@@ -935,30 +1148,78 @@ class LabController {
     this.pushTelemetryNow();
   }
 
-  setBridgeLoadFraction(frac: number): void {
+  setVehicleFraction(vehicleId: string, frac: number): void {
+    if (this.experimentType !== 'bridge') return;
     const start = this.blueprint.config.spanStart ?? 0;
     const end = this.blueprint.config.spanEnd ?? 12;
     const x = Math.round((start + (end - start) * frac) * 20) / 20;
-    this.history.push(deepClone(this.blueprint));
-    this.blueprint.config.loadX = x;
-    this.blueprint.config.movingLoad = false;
-    this.backend.updateRuntimeConfig({ loadX: x, movingLoad: false });
-    this.pushEditorState();
-    this.pushTelemetryNow();
-    this._showToast(`载荷已定位至 ${(frac * 100).toFixed(0)}% 跨 (x = ${x.toFixed(2)} m)`);
+    this.updateVehicle(vehicleId, { x, moving: false }, true);
+    this._showToast(`已定位至 ${(frac * 100).toFixed(0)}% 跨 (x = ${x.toFixed(2)} m)`);
+  }
+
+  dragVehiclePosition(vehicleId: string, wx: number, shiftSnap: boolean): void {
+    if (this.experimentType !== 'bridge') return;
+    const spanStart = this.blueprint.config.spanStart ?? 0;
+    const spanEnd = this.blueprint.config.spanEnd ?? 12;
+    const spanLen = Math.max(1e-3, spanEnd - spanStart);
+    let targetX = Math.max(spanStart, Math.min(spanEnd, wx));
+    if (shiftSnap) {
+      // Shift snaps cleanly to 1/4, 1/2, 3/4 span milestones!
+      const milestones = [0.25, 0.5, 0.75].map((f) => spanStart + spanLen * f);
+      let best = milestones[0];
+      let bestD = Infinity;
+      for (const m of milestones) {
+        const d = Math.abs(targetX - m);
+        if (d < bestD) {
+          bestD = d;
+          best = m;
+        }
+      }
+      targetX = Math.round(best * 20) / 20;
+    } else {
+      targetX = Math.round(targetX * 20) / 20;
+    }
+    this.updateVehicle(vehicleId, { x: targetX, moving: false }, false);
+  }
+
+  setBridgeForce(valKn: number): void {
+    const vehicles = this._ensureBridgeVehicles();
+    if (vehicles.length > 0) {
+      this.updateVehicle(vehicles[0].id, { weightKn: valKn }, false);
+    } else {
+      this.blueprint.config.loadForceKn = valKn;
+      this.backend.updateRuntimeConfig({ loadForceKn: valKn });
+      this.pushEditorState();
+      this.pushTelemetryNow();
+    }
+  }
+
+  setBridgeLoadX(x: number): void {
+    const vehicles = this._ensureBridgeVehicles();
+    if (vehicles.length > 0) {
+      this.updateVehicle(vehicles[0].id, { x, moving: false }, false);
+    }
+  }
+
+  setBridgeLoadFraction(frac: number): void {
+    const vehicles = this._ensureBridgeVehicles();
+    if (vehicles.length > 0) {
+      this.setVehicleFraction(vehicles[0].id, frac);
+    }
   }
 
   setMovingLoad(enabled: boolean): void {
-    this.history.push(deepClone(this.blueprint));
-    this.blueprint.config.movingLoad = enabled;
-    this.backend.updateRuntimeConfig({ movingLoad: enabled });
-    this.pushEditorState();
+    const vehicles = this._ensureBridgeVehicles();
+    if (vehicles.length > 0) {
+      this.updateVehicle(vehicles[0].id, { moving: enabled }, true);
+    }
   }
 
   setMovingSpeed(speed: number): void {
-    this.blueprint.config.movingSpeed = speed;
-    this.backend.updateRuntimeConfig({ movingSpeed: speed });
-    this.pushEditorState();
+    const vehicles = this._ensureBridgeVehicles();
+    if (vehicles.length > 0) {
+      this.updateVehicle(vehicles[0].id, { speed }, false);
+    }
   }
 
   setIncludeSelfWeight(enabled: boolean): void {
@@ -1199,6 +1460,26 @@ class LabController {
     }
 
     const cfg = this.blueprint.config || {};
+    const runtimeBridgeVehicles =
+      this.simPhase !== 'editing'
+        ? this.backend.getFrameState()?.bridgeState?.vehicles || null
+        : null;
+    const liveVehicles: VehicleDef[] =
+      this.experimentType === 'bridge'
+        ? this._ensureBridgeVehicles().map((v) => {
+            const rv = runtimeBridgeVehicles?.find((item) => item.id === v.id);
+            return rv ? { ...v, x: rv.x } : { ...v };
+          })
+        : [];
+    const totalVehicleWeightKn = liveVehicles
+      .filter((v) => v.enabled)
+      .reduce((sum, v) => sum + Math.max(0, v.weightKn), 0);
+    const selectedVehicleId =
+      this.selectedItem?.type === 'vehicle' &&
+      liveVehicles.some((v) => v.id === this.selectedItem!.id)
+        ? this.selectedItem.id
+        : null;
+
     const payload: EditorStateSyncPayload = {
       scene: this.experimentType,
       presetId: this.blueprint.presetId || '',
@@ -1243,12 +1524,15 @@ class LabController {
       propPrestressKnText,
       propSectionSummary,
 
-      loadForceKn: cfg.loadForceKn !== undefined ? Number(cfg.loadForceKn) : 480,
-      loadX: cfg.loadX !== undefined ? Number(cfg.loadX) : 3.0,
+      vehicles: liveVehicles,
+      selectedVehicleId,
+      totalVehicleWeightKn,
+      loadForceKn: totalVehicleWeightKn,
+      loadX: liveVehicles[0]?.x ?? (cfg.loadX !== undefined ? Number(cfg.loadX) : 3.0),
       spanStart: cfg.spanStart !== undefined ? Number(cfg.spanStart) : 0,
       spanEnd: cfg.spanEnd !== undefined ? Number(cfg.spanEnd) : 12,
-      movingLoad: Boolean(cfg.movingLoad),
-      movingSpeed: cfg.movingSpeed !== undefined ? Number(cfg.movingSpeed) : 2.0,
+      movingLoad: liveVehicles.some((v) => v.enabled && v.moving),
+      movingSpeed: liveVehicles[0]?.speed ?? (cfg.movingSpeed !== undefined ? Number(cfg.movingSpeed) : 2.0),
       includeSelfWeight: cfg.includeSelfWeight !== false,
 
       pressSpeedMmS: cfg.pressSpeedMmS !== undefined ? Number(cfg.pressSpeedMmS) : 10,
@@ -1278,6 +1562,7 @@ class LabController {
     let inspectorModeTag = '全局概览';
     let inspectorMember: InspectorMemberTelemetry | null = null;
     let inspectorNode: InspectorNodeTelemetry | null = null;
+    let inspectorVehicle: InspectorVehicleTelemetry | null = null;
 
     if (target) {
       inspectorModeTag = this.hoveredItem ? `悬停 ${target.id}` : `已选 ${target.id}`;
@@ -1368,6 +1653,27 @@ class LabController {
             contactFyKn: (n.contactFy || 0) / 1000,
           };
         }
+      } else if (target.type === 'vehicle' && st.bridgeState) {
+        const rv = st.bridgeState.vehicles.find((x) => x.id === target.id);
+        if (rv) {
+          const spanLen = Math.max(1e-6, st.bridgeState.spanEnd - st.bridgeState.spanStart);
+          inspectorVehicle = {
+            id: rv.id,
+            name: rv.name,
+            weightKn: rv.weightKn,
+            x: rv.x,
+            spanPct: Math.round(((rv.x - st.bridgeState.spanStart) / spanLen) * 100),
+            wheelbase: rv.wheelbase,
+            speed: rv.speed,
+            currentSpeed: rv.currentSpeed,
+            moving: rv.moving,
+            motionMode: rv.motionMode,
+            enabled: rv.enabled,
+            status: rv.status,
+            supportedWheelCount: rv.wheels.filter((w) => w.supported).length,
+            totalWheelCount: rv.wheels.length || (rv.wheelbase > 1e-4 ? 2 : 1),
+          };
+        }
       }
     }
 
@@ -1442,10 +1748,19 @@ class LabController {
         message: e.message,
       }));
 
-    // Keep live bridge moving load X synced smoothly in UI when running moving-load mode
-    if (st.bridgeState && this.blueprint.config.movingLoad && this.simPhase === 'running') {
-      this.blueprint.config.loadX = st.bridgeState.loadX;
-      this.pushEditorState();
+    // Track live vehicle runtime statuses (never overwrite initial blueprint x while running so Reset restores start pos!)
+    const vehicleStatuses: Record<string, VehicleRuntimeStatus> = {};
+    if (st.bridgeState) {
+      let movedAny = false;
+      for (const rv of st.bridgeState.vehicles) {
+        vehicleStatuses[rv.id] = rv.status;
+        if (this.simPhase === 'running' && rv.moving && rv.enabled && rv.status !== 'unsupported') {
+          movedAny = true;
+        }
+      }
+      if (movedAny) {
+        this.pushEditorState();
+      }
     }
 
     const payload: TelemetrySnapshotPayload = {
@@ -1464,6 +1779,8 @@ class LabController {
       inspectorModeTag,
       inspectorMember,
       inspectorNode,
+      inspectorVehicle,
+      vehicleStatuses,
       hasBaseline: this.baselineSnapshot !== null,
       compareDiff,
       pressChart,

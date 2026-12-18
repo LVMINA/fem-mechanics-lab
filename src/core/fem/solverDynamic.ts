@@ -21,7 +21,15 @@ export function captureDynamicCheckpoint(host: SolverStepHost): DynamicCheckpoin
     v: new Float64Array(host.v),
     a: new Float64Array(host.a),
     fExtPrev: new Float64Array(host.fExtPrev),
-    bridgeState: host.bridgeState ? { ...host.bridgeState } : null,
+    bridgeState: host.bridgeState
+      ? {
+          ...host.bridgeState,
+          vehicles: host.bridgeState.vehicles.map((v) => ({
+            ...v,
+            wheels: v.wheels.map((w) => ({ ...w })),
+          })),
+        }
+      : null,
     pressStroke: host.pressState ? host.pressState.stroke : 0,
     pressPlatenY: host.pressState ? host.pressState.platenY : 0,
     eventsLen: host.events.length,
@@ -48,7 +56,15 @@ export function restoreDynamicCheckpoint(host: SolverStepHost, cp: DynamicCheckp
   host.v.set(cp.v);
   host.a.set(cp.a);
   host.fExtPrev.set(cp.fExtPrev);
-  if (cp.bridgeState && host.bridgeState) Object.assign(host.bridgeState, cp.bridgeState);
+  if (cp.bridgeState && host.bridgeState) {
+    Object.assign(host.bridgeState, {
+      ...cp.bridgeState,
+      vehicles: cp.bridgeState.vehicles.map((v) => ({
+        ...v,
+        wheels: v.wheels.map((w) => ({ ...w })),
+      })),
+    });
+  }
   if (host.pressState) {
     host.pressState.stroke = cp.pressStroke;
     host.pressState.platenY = cp.pressPlatenY;

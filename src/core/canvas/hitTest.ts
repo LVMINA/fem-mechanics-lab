@@ -119,11 +119,17 @@ export function hitTestFrame(
 ): HitTarget | null {
   if (!frameState) return null;
 
-  if (frameState.bridgeState) {
-    const deckY = interpolateDeckVisualY(frameState, frameState.bridgeState.loadX, deformScale);
-    const lsp = worldToScreen(frameState.bridgeState.loadX, deckY);
-    if (Math.abs(sx - lsp.x) <= 24 && sy >= lsp.y - 68 && sy <= lsp.y + 8) {
-      return { type: 'bridge-load', id: 'LOAD' };
+  if (frameState.bridgeState && frameState.bridgeState.vehicles.length > 0) {
+    // Check vehicles in reverse draw order so top-most vehicle picks first
+    const vehicles = frameState.bridgeState.vehicles;
+    for (let i = vehicles.length - 1; i >= 0; i--) {
+      const v = vehicles[i];
+      const deckY = interpolateDeckVisualY(frameState, v.x, deformScale);
+      const lsp = worldToScreen(v.x, deckY);
+      const halfHitW = Math.max(24, v.wheelbase * 0.5 * 55 + 14);
+      if (Math.abs(sx - lsp.x) <= halfHitW && sy >= lsp.y - 68 && sy <= lsp.y + 10) {
+        return { type: 'vehicle', id: v.id };
+      }
     }
   }
 

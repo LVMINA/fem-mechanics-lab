@@ -184,6 +184,13 @@ export function captureRunSnapshot(
 function buildAutoLabel(frameState: SimulationFrameState): string {
   if (frameState.bridgeState) {
     const b = frameState.bridgeState;
+    const activeVehicles = (b.vehicles || []).filter((v) => v.enabled && v.weightKn > 0);
+    if (activeVehicles.length === 0) {
+      return `桥梁 0辆车 (纯自重)`;
+    }
+    if (activeVehicles.length > 1) {
+      return `桥梁 ${activeVehicles.length}辆车 (总${(b.loadForce / 1000).toFixed(0)}kN)`;
+    }
     const pct = Math.round((b.loadFraction || 0) * 100);
     return `桥梁 x=${b.loadX.toFixed(1)}m (${pct}%跨, ${(b.loadForce / 1000).toFixed(0)}kN)`;
   }

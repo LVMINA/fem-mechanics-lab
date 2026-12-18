@@ -15,14 +15,19 @@ import {
   type NodeFrameState,
   type PressFrameState,
   type SimulationFrameState,
+  type VehicleRuntimeState,
+  type VehicleWheelRuntime,
 } from '../backendInterface.ts';
 import { computeSectionProps, getMaterial } from '../materials.ts';
-import type {
-  BlueprintConfig,
-  ExperimentType,
-  FailureMode,
-  LabBlueprint,
-  SolverMode,
+import {
+  migrateLegacyBridgeVehicles,
+  normalizeVehicleDef,
+  type BlueprintConfig,
+  type ExperimentType,
+  type FailureMode,
+  type LabBlueprint,
+  type SolverMode,
+  type VehicleDef,
 } from '../schema.ts';
 import { assembleBeamElement, BUCKLING_K_EFF } from './elementBeam.ts';
 import {
@@ -308,7 +313,7 @@ export class FrameFemBackend extends SimulationBackend {
         moment2: 0,
         midMoment: 0,
         maxMoment: 0,
-        interiorLoad: null,
+        interiorLoads: [],
         axialStress: 0,
         bendingStress: 0,
         combinedStress: 0,
@@ -387,25 +392,108 @@ export class FrameFemBackend extends SimulationBackend {
       }
       const spanStart = this.config.spanStart !== undefined ? Number(this.config.spanStart) : minX;
       const spanEnd = this.config.spanEnd !== undefined ? Number(this.config.spanEnd) : maxX;
-      const loadX =
-        this.config.loadX !== undefined
-          ? Math.max(spanStart, Math.min(spanEnd, Number(this.config.loadX)))
-          : spanStart + (spanEnd - spanStart) * 0.25;
 
-      const rawLoadKn = this.config.loadForceKn !== undefined ? Number(this.config.loadForceKn) : 480;
-      const loadForce = Math.max(0, Number.isFinite(rawLoadKn) ? rawLoadKn : 0) * 1000;
+      let vehicleDefs: VehicleDef[];
+      if (experimentConfig && Array.isArray(experimentConfig.vehicles)) {
+        vehicleDefs = experimentConfig.vehicles.map((v, i) =>
+          normalizeVehicleDef(v, i, spanStart, spanEnd)
+        );
+      } else if (Array.isArray(this.blueprint.vehicles)) {
+        vehicleDefs = this.blueprint.vehicles.map((v, i) =>
+          normalizeVehicleDef(v, i, spanStart, spanEnd)
+        );
+      } else {
+        vehicleDefs = migrateLegacyBridgeVehicles(this.config, spanStart, spanEnd);
+      }
+
+      // Apply explicit legacy single-load overrides passed via experimentConfig (keeps legacy tests 100% compatible)
+      if (experimentConfig) {
+        const hasLegacyPatch =
+          experimentConfig.loadForceKn !== undefined ||
+          experimentConfig.loadX !== undefined ||
+          experimentConfig.movingLoad !== undefined ||
+          experimentConfig.movingSpeed !== undefined;
+        if (hasLegacyPatch) {
+          if (vehicleDefs.length === 0) {
+            const rawKn =
+              experimentConfig.loadForceKn !== undefined
+                ? Number(experimentConfig.loadForceKn)
+                : 0;
+            if (Number.isFinite(rawKn) && rawKn > 0) {
+              vehicleDefs.push(
+                normalizeVehicleDef(
+                  {
+                    id: 'V1',
+                    name: '1号车',
+                    weightKn: rawKn,
+                    x:
+                      experimentConfig.loadX !== undefined
+                        ? Number(experimentConfig.loadX)
+                        : spanStart + (spanEnd - spanStart) * 0.25,
+                    wheelbase: 0,
+                    speed:
+                      experimentConfig.movingSpeed !== undefined
+                        ? Number(experimentConfig.movingSpeed)
+                        : 2.0,
+                    moving: Boolean(experimentConfig.movingLoad),
+                    motionMode: 'pingpong',
+                    enabled: true,
+                  },
+                  0,
+                  spanStart,
+                  spanEnd
+                )
+              );
+            }
+          } else {
+            const v0 = vehicleDefs[0];
+            if (experimentConfig.loadForceKn !== undefined) {
+              const rawKn = Number(experimentConfig.loadForceKn);
+              v0.weightKn = Number.isFinite(rawKn) ? Math.max(0, Math.min(2000, rawKn)) : 0;
+            }
+            if (experimentConfig.loadX !== undefined) {
+              v0.x = Math.max(spanStart, Math.min(spanEnd, Number(experimentConfig.loadX)));
+            }
+            if (experimentConfig.movingLoad !== undefined) {
+              v0.moving = Boolean(experimentConfig.movingLoad);
+            }
+            if (experimentConfig.movingSpeed !== undefined) {
+              v0.speed = Number(experimentConfig.movingSpeed) || 2.0;
+            }
+          }
+        }
+      }
+
+      const runtimeVehicles: VehicleRuntimeState[] = vehicleDefs.map((def) => ({
+        id: def.id,
+        name: def.name,
+        weightKn: def.weightKn,
+        x: Math.max(spanStart, Math.min(spanEnd, def.x)),
+        y: 0,
+        tiltRad: 0,
+        wheelbase: def.wheelbase,
+        speed: def.speed,
+        currentSpeed: def.speed,
+        moving: def.moving,
+        motionMode: def.motionMode,
+        enabled: def.enabled,
+        status: def.enabled ? 'active' : 'disabled',
+        wheels: [],
+      }));
 
       this.bridgeState = {
         spanStart,
         spanEnd,
-        loadX,
+        loadX: spanStart + (spanEnd - spanStart) * 0.25,
         loadY: 0,
-        loadForce,
-        moving: Boolean(this.config.movingLoad),
-        speed: Number(this.config.movingSpeed) || 2.0,
+        loadForce: 0,
+        moving: false,
+        speed: 2.0,
         direction: 1,
-        loadFraction: (loadX - spanStart) / Math.max(1e-6, spanEnd - spanStart),
+        loadFraction: 0.25,
+        vehicles: runtimeVehicles,
       };
+      this._syncPrimaryBridgeSummary();
       this.pressState = null;
     } else if (this.experimentType === 'press') {
       let maxY = 0;
@@ -447,24 +535,85 @@ export class FrameFemBackend extends SimulationBackend {
       this.a.fill(0);
     }
     if (this.bridgeState) {
-      if (patch.loadForceKn !== undefined) {
-        this.bridgeState.loadForce = Math.max(0, Number(patch.loadForceKn)) * 1000;
+      if (Array.isArray(patch.vehicles)) {
+        const prevMap = new Map(this.bridgeState.vehicles.map((v) => [v.id, v]));
+        this.bridgeState.vehicles = patch.vehicles.map((raw, i) => {
+          const def = normalizeVehicleDef(
+            raw,
+            i,
+            this.bridgeState!.spanStart,
+            this.bridgeState!.spanEnd
+          );
+          const prev = prevMap.get(def.id);
+          const sameSpeedMag = prev && Math.abs(Math.abs(prev.speed) - Math.abs(def.speed)) < 1e-6 && Math.sign(prev.speed) === Math.sign(def.speed);
+          return {
+            id: def.id,
+            name: def.name,
+            weightKn: def.weightKn,
+            x: Math.max(this.bridgeState!.spanStart, Math.min(this.bridgeState!.spanEnd, def.x)),
+            y: prev ? prev.y : 0,
+            tiltRad: prev ? prev.tiltRad : 0,
+            wheelbase: def.wheelbase,
+            speed: def.speed,
+            currentSpeed: sameSpeedMag && prev ? prev.currentSpeed : def.speed,
+            moving: def.moving,
+            motionMode: def.motionMode,
+            enabled: def.enabled,
+            status: !def.enabled ? 'disabled' : prev?.status === 'unsupported' && Math.abs(prev.x - def.x) < 1e-4 ? 'unsupported' : 'active',
+            wheels: prev ? prev.wheels : [],
+          };
+        });
+      } else {
+        const hasLegacyPatch =
+          patch.loadForceKn !== undefined ||
+          patch.loadX !== undefined ||
+          patch.movingLoad !== undefined ||
+          patch.movingSpeed !== undefined;
+        if (hasLegacyPatch) {
+          if (this.bridgeState.vehicles.length === 0 && patch.loadForceKn !== undefined && Number(patch.loadForceKn) > 0) {
+            this.bridgeState.vehicles.push({
+              id: 'V1',
+              name: '1号车',
+              weightKn: Math.max(0, Number(patch.loadForceKn)),
+              x:
+                patch.loadX !== undefined
+                  ? Math.max(this.bridgeState.spanStart, Math.min(this.bridgeState.spanEnd, Number(patch.loadX)))
+                  : this.bridgeState.loadX,
+              y: 0,
+              tiltRad: 0,
+              wheelbase: 0,
+              speed: patch.movingSpeed !== undefined ? Number(patch.movingSpeed) : 2.0,
+              currentSpeed: patch.movingSpeed !== undefined ? Number(patch.movingSpeed) : 2.0,
+              moving: Boolean(patch.movingLoad),
+              motionMode: 'pingpong',
+              enabled: true,
+              status: 'active',
+              wheels: [],
+            });
+          } else if (this.bridgeState.vehicles.length > 0) {
+            const v0 = this.bridgeState.vehicles[0];
+            if (patch.loadForceKn !== undefined) {
+              v0.weightKn = Math.max(0, Number(patch.loadForceKn));
+            }
+            if (patch.loadX !== undefined) {
+              v0.x = Math.max(
+                this.bridgeState.spanStart,
+                Math.min(this.bridgeState.spanEnd, Number(patch.loadX))
+              );
+              if (v0.enabled) v0.status = 'active';
+            }
+            if (patch.movingLoad !== undefined) {
+              v0.moving = Boolean(patch.movingLoad);
+            }
+            if (patch.movingSpeed !== undefined) {
+              const spd = Number(patch.movingSpeed);
+              v0.speed = spd;
+              v0.currentSpeed = Math.sign(v0.currentSpeed || 1) * Math.abs(spd);
+            }
+          }
+        }
       }
-      if (patch.loadX !== undefined) {
-        this.bridgeState.loadX = Math.max(
-          this.bridgeState.spanStart,
-          Math.min(this.bridgeState.spanEnd, Number(patch.loadX))
-        );
-        this.bridgeState.loadFraction =
-          (this.bridgeState.loadX - this.bridgeState.spanStart) /
-          Math.max(1e-6, this.bridgeState.spanEnd - this.bridgeState.spanStart);
-      }
-      if (patch.movingLoad !== undefined) {
-        this.bridgeState.moving = Boolean(patch.movingLoad);
-      }
-      if (patch.movingSpeed !== undefined) {
-        this.bridgeState.speed = Math.max(0.2, Number(patch.movingSpeed));
-      }
+      this._syncPrimaryBridgeSummary();
     }
     if (this.pressState) {
       if (patch.pressSpeedMmS !== undefined) {
@@ -587,21 +736,77 @@ export class FrameFemBackend extends SimulationBackend {
     };
   }
 
+  private _syncPrimaryBridgeSummary(): void {
+    if (!this.bridgeState) return;
+    const spanLen = Math.max(1e-6, this.bridgeState.spanEnd - this.bridgeState.spanStart);
+    const active = this.bridgeState.vehicles.filter((v) => v.enabled);
+    let totalForce = 0;
+    for (const v of active) {
+      if (v.status !== 'unsupported') {
+        totalForce += Math.max(0, v.weightKn) * 1000;
+      }
+    }
+    this.bridgeState.loadForce = totalForce;
+    const primary = active[0] || this.bridgeState.vehicles[0] || null;
+    if (primary) {
+      this.bridgeState.loadX = primary.x;
+      this.bridgeState.loadY = primary.y;
+      this.bridgeState.moving = active.some((v) => v.moving);
+      this.bridgeState.speed = Math.abs(primary.speed);
+      this.bridgeState.direction = primary.currentSpeed < 0 ? -1 : 1;
+      this.bridgeState.loadFraction = (primary.x - this.bridgeState.spanStart) / spanLen;
+    } else {
+      this.bridgeState.loadX = this.bridgeState.spanStart + spanLen * 0.5;
+      this.bridgeState.loadY = 0;
+      this.bridgeState.moving = false;
+      this.bridgeState.loadFraction = 0.5;
+    }
+  }
+
   private _updateExperimentProgression(h: number): void {
-    if (this.bridgeState && this.bridgeState.moving) {
+    if (this.bridgeState) {
       const spanLen = this.bridgeState.spanEnd - this.bridgeState.spanStart;
       if (spanLen > 1e-3) {
-        this.bridgeState.loadX += this.bridgeState.direction * this.bridgeState.speed * h;
         const margin = Math.min(0.25, spanLen * 0.03);
-        if (this.bridgeState.loadX >= this.bridgeState.spanEnd - margin) {
-          this.bridgeState.loadX = this.bridgeState.spanEnd - margin;
-          this.bridgeState.direction = -1;
-        } else if (this.bridgeState.loadX <= this.bridgeState.spanStart + margin) {
-          this.bridgeState.loadX = this.bridgeState.spanStart + margin;
-          this.bridgeState.direction = 1;
+        for (const v of this.bridgeState.vehicles) {
+          if (!v.enabled || !v.moving || v.status === 'unsupported') continue;
+          if (Math.abs(v.currentSpeed) < 1e-6) continue;
+          const halfWB = Math.max(0, v.wheelbase * 0.5);
+          let minX = this.bridgeState.spanStart + Math.max(margin, halfWB);
+          let maxX = this.bridgeState.spanEnd - Math.max(margin, halfWB);
+          if (minX > maxX) {
+            const mid = 0.5 * (this.bridgeState.spanStart + this.bridgeState.spanEnd);
+            minX = mid;
+            maxX = mid;
+          }
+          v.x += v.currentSpeed * h;
+          if (v.motionMode === 'loop') {
+            const travel = Math.max(1e-3, maxX - minX);
+            if (v.x > maxX) {
+              v.x = minX + ((v.x - minX) % travel);
+            } else if (v.x < minX) {
+              v.x = maxX - ((minX - v.x) % travel);
+            }
+          } else if (v.motionMode === 'stop') {
+            if (v.x >= maxX) {
+              v.x = maxX;
+              v.currentSpeed = 0;
+            } else if (v.x <= minX) {
+              v.x = minX;
+              v.currentSpeed = 0;
+            }
+          } else {
+            // 'pingpong'
+            if (v.x >= maxX) {
+              v.x = maxX;
+              v.currentSpeed = -Math.abs(v.currentSpeed);
+            } else if (v.x <= minX) {
+              v.x = minX;
+              v.currentSpeed = Math.abs(v.currentSpeed);
+            }
+          }
         }
-        this.bridgeState.loadFraction =
-          (this.bridgeState.loadX - this.bridgeState.spanStart) / spanLen;
+        this._syncPrimaryBridgeSummary();
       }
     }
 
@@ -696,7 +901,7 @@ export class FrameFemBackend extends SimulationBackend {
   private _assembleExternalLoads(fExt: Float64Array, simTime = this.time): void {
     this.lastExternalLoads = [];
     for (const el of this.members) {
-      el.interiorLoad = null;
+      el.interiorLoads = [];
     }
     const ramp = this.experimentType === 'bridge' ? Math.min(1.0, simTime / 0.3) : 1.0;
 
@@ -710,128 +915,218 @@ export class FrameFemBackend extends SimulationBackend {
       }
     }
 
-    if (this.bridgeState && this.bridgeState.loadForce > 0) {
-      const P = this.bridgeState.loadForce * ramp;
-      const lx = this.bridgeState.loadX;
+    if (this.bridgeState && this.bridgeState.vehicles.length > 0) {
+      const hasDeckMembers = this.members.some((el) => el.isDeck);
 
-      let candidate = this._findBridgeLoadMember(lx, true);
-      if (!candidate) candidate = this._findBridgeLoadMember(lx, false);
-
-      if (candidate) {
-        const n1 = this.nodes[candidate.i1];
-        const n2 = this.nodes[candidate.i2];
-        const n1IsLeft = n1.x0 <= n2.x0;
-        const leftIdx = n1IsLeft ? candidate.i1 : candidate.i2;
-        const rightIdx = n1IsLeft ? candidate.i2 : candidate.i1;
-        const nL = this.nodes[leftIdx];
-        const nR = this.nodes[rightIdx];
-
-        const dx0 = nR.x0 - nL.x0;
-        const dy0 = nR.y0 - nL.y0;
-        const spanX = Math.max(1e-6, dx0);
-        const xiLR = Math.max(0, Math.min(1, (lx - nL.x0) / spanX));
-        const L0 = candidate.L0;
-        const cLR = dx0 / Math.max(1e-6, L0);
-        const sLR = dy0 / Math.max(1e-6, L0);
-
-        const qDown = P * cLR;
-        const pAxial = -P * sLR;
-
-        const hingeL = n1IsLeft ? candidate.hinge1 : candidate.hinge2;
-        const hingeR = n1IsLeft ? candidate.hinge2 : candidate.hinge1;
-        const a = xiLR;
-        const b = 1 - xiLR;
-
-        let mL = 0;
-        let mR = 0;
-        let fTransL = 0;
-        let fTransR = 0;
-
-        if (!hingeL && !hingeR) {
-          mL = -qDown * L0 * a * b * b;
-          mR = +qDown * L0 * a * a * b;
-          fTransL = -qDown * (1 - 3 * a * a + 2 * a * a * a);
-          fTransR = -qDown * (3 * a * a - 2 * a * a * a);
-        } else if (hingeL && !hingeR) {
-          mL = 0;
-          mR = +qDown * L0 * 0.5 * a * (1 - a * a);
-          fTransL = -qDown * b + mR / L0;
-          fTransR = -qDown * a - mR / L0;
-        } else if (!hingeL && hingeR) {
-          mL = -qDown * L0 * 0.5 * b * (1 - b * b);
-          mR = 0;
-          fTransL = -qDown * b + mL / L0;
-          fTransR = -qDown * a - mL / L0;
-        } else {
-          mL = 0;
-          mR = 0;
-          fTransL = -qDown * b;
-          fTransR = -qDown * a;
+      for (const v of this.bridgeState.vehicles) {
+        if (!v.enabled) {
+          v.status = 'disabled';
+          v.wheels = [];
+          continue;
         }
 
-        const fAxL = pAxial * b;
-        const fAxR = pAxial * a;
+        const totalP = Math.max(0, v.weightKn) * 1000 * ramp;
+        const wheelCoords: number[] =
+          v.wheelbase > 1e-4
+            ? [v.x - v.wheelbase * 0.5, v.x + v.wheelbase * 0.5]
+            : [v.x];
+        const wheelP = wheelCoords.length === 2 ? totalP * 0.5 : totalP;
 
-        fExt[leftIdx * 3] += cLR * fAxL - sLR * fTransL;
-        fExt[leftIdx * 3 + 1] += sLR * fAxL + cLR * fTransL;
-        fExt[rightIdx * 3] += cLR * fAxR - sLR * fTransR;
-        fExt[rightIdx * 3 + 1] += sLR * fAxR + cLR * fTransR;
-        fExt[leftIdx * 3 + 2] += mL;
-        fExt[rightIdx * 3 + 2] += mR;
+        const wheelsOut: VehicleWheelRuntime[] = [];
+        let anyUnsupported = false;
+        let singleSlopeRad = 0;
 
-        const xiNative = n1IsLeft ? xiLR : 1 - xiLR;
-        const qNative = n1IsLeft ? qDown : -qDown;
-        const femM1 = n1IsLeft ? -mL : -mR;
-        const femM2 = n1IsLeft ? -mR : -mL;
-        candidate.interiorLoad = {
-          xi: xiNative,
-          q: qNative,
-          femM1,
-          femM2,
-          absQ: Math.abs(qDown),
-        };
+        for (const wx of wheelCoords) {
+          let candidate = this._findBridgeLoadMember(wx, true);
+          if (!candidate && !hasDeckMembers) {
+            candidate = this._findBridgeLoadMember(wx, false);
+          }
 
-        const yL = nL.y0 + this.u[leftIdx * 3 + 1];
-        const yR = nR.y0 + this.u[rightIdx * 3 + 1];
-        const EI = Math.max(1, candidate.E * candidate.inertia);
-        const bubbleDisp = candidate.tensionOnly
-          ? 0
-          : -(qDown * L0 * L0 * L0 * a * a * a * b * b * b) / (3 * EI);
-        this.bridgeState.loadY = yL * b + yR * a + bubbleDisp * cLR;
+          if (candidate) {
+            const n1 = this.nodes[candidate.i1];
+            const n2 = this.nodes[candidate.i2];
+            const n1IsLeft = n1.x0 <= n2.x0;
+            const leftIdx = n1IsLeft ? candidate.i1 : candidate.i2;
+            const rightIdx = n1IsLeft ? candidate.i2 : candidate.i1;
+            const nL = this.nodes[leftIdx];
+            const nR = this.nodes[rightIdx];
 
-        this.lastExternalLoads.push({
-          x: lx,
-          y: this.bridgeState.loadY,
-          fx: 0,
-          fy: -P,
-          label: `${(P / 1000).toFixed(0)} kN`,
-          kind: 'bridge-load',
-        });
-      } else if (this.nodes.length > 0) {
-        let bestIdx = -1;
-        let bestDist = Infinity;
-        for (let i = 0; i < this.nodes.length; i++) {
-          if (this.nodes[i].detached) continue;
-          const d = Math.abs(this.nodes[i].x0 - lx);
-          if (d < bestDist) {
-            bestDist = d;
-            bestIdx = i;
+            const dx0 = nR.x0 - nL.x0;
+            const dy0 = nR.y0 - nL.y0;
+            const spanX = Math.max(1e-6, dx0);
+            const xiLR = Math.max(0, Math.min(1, (wx - nL.x0) / spanX));
+            const L0 = candidate.L0;
+            const cLR = dx0 / Math.max(1e-6, L0);
+            const sLR = dy0 / Math.max(1e-6, L0);
+
+            const qDown = wheelP * cLR;
+            const pAxial = -wheelP * sLR;
+
+            const hingeL = n1IsLeft ? candidate.hinge1 : candidate.hinge2;
+            const hingeR = n1IsLeft ? candidate.hinge2 : candidate.hinge1;
+            const a = xiLR;
+            const b = 1 - xiLR;
+
+            if (wheelP > 0) {
+              let mL = 0;
+              let mR = 0;
+              let fTransL = 0;
+              let fTransR = 0;
+
+              if (!hingeL && !hingeR) {
+                mL = -qDown * L0 * a * b * b;
+                mR = +qDown * L0 * a * a * b;
+                fTransL = -qDown * (1 - 3 * a * a + 2 * a * a * a);
+                fTransR = -qDown * (3 * a * a - 2 * a * a * a);
+              } else if (hingeL && !hingeR) {
+                mL = 0;
+                mR = +qDown * L0 * 0.5 * a * (1 - a * a);
+                fTransL = -qDown * b + mR / L0;
+                fTransR = -qDown * a - mR / L0;
+              } else if (!hingeL && hingeR) {
+                mL = -qDown * L0 * 0.5 * b * (1 - b * b);
+                mR = 0;
+                fTransL = -qDown * b + mL / L0;
+                fTransR = -qDown * a - mL / L0;
+              } else {
+                mL = 0;
+                mR = 0;
+                fTransL = -qDown * b;
+                fTransR = -qDown * a;
+              }
+
+              const fAxL = pAxial * b;
+              const fAxR = pAxial * a;
+
+              fExt[leftIdx * 3] += cLR * fAxL - sLR * fTransL;
+              fExt[leftIdx * 3 + 1] += sLR * fAxL + cLR * fTransL;
+              fExt[rightIdx * 3] += cLR * fAxR - sLR * fTransR;
+              fExt[rightIdx * 3 + 1] += sLR * fAxR + cLR * fTransR;
+              fExt[leftIdx * 3 + 2] += mL;
+              fExt[rightIdx * 3 + 2] += mR;
+
+              const xiNative = n1IsLeft ? xiLR : 1 - xiLR;
+              const qNative = n1IsLeft ? qDown : -qDown;
+              const femM1 = n1IsLeft ? -mL : -mR;
+              const femM2 = n1IsLeft ? -mR : -mL;
+              candidate.interiorLoads.push({
+                xi: xiNative,
+                q: qNative,
+                femM1,
+                femM2,
+                absQ: Math.abs(qDown),
+              });
+            }
+
+            const xLcur = nL.x0 + this.u[leftIdx * 3];
+            const yLcur = nL.y0 + this.u[leftIdx * 3 + 1];
+            const xRcur = nR.x0 + this.u[rightIdx * 3];
+            const yRcur = nR.y0 + this.u[rightIdx * 3 + 1];
+            const EI = Math.max(1, candidate.E * candidate.inertia);
+            const bubbleDisp =
+              candidate.tensionOnly || wheelP <= 0
+                ? 0
+                : -(qDown * L0 * L0 * L0 * a * a * a * b * b * b) / (3 * EI);
+            const wheelY = yLcur * b + yRcur * a + bubbleDisp * cLR;
+            singleSlopeRad = Math.atan2(yRcur - yLcur, Math.max(1e-4, xRcur - xLcur));
+
+            wheelsOut.push({
+              x: wx,
+              y: wheelY,
+              force: wheelP,
+              supported: true,
+              memberId: candidate.id,
+            });
+
+            if (wheelP > 0) {
+              this.lastExternalLoads.push({
+                x: wx,
+                y: wheelY,
+                fx: 0,
+                fy: -wheelP,
+                label: `${(wheelP / 1000).toFixed(0)} kN`,
+                kind: 'bridge-load',
+              });
+            }
+          } else if (!hasDeckMembers && this.nodes.length > 0) {
+            // Custom non-deck structure fallback: only load a non-detached node within 0.5m
+            let bestIdx = -1;
+            let bestDist = 0.5;
+            for (let i = 0; i < this.nodes.length; i++) {
+              if (this.nodes[i].detached) continue;
+              const d = Math.abs(this.nodes[i].x0 - wx);
+              if (d <= bestDist) {
+                bestDist = d;
+                bestIdx = i;
+              }
+            }
+            if (bestIdx >= 0) {
+              if (wheelP > 0) {
+                fExt[bestIdx * 3 + 1] -= wheelP;
+              }
+              const nBest = this.nodes[bestIdx];
+              const wy = nBest.y0 + this.u[bestIdx * 3 + 1];
+              wheelsOut.push({
+                x: wx,
+                y: wy,
+                force: wheelP,
+                supported: true,
+                memberId: null,
+              });
+              if (wheelP > 0) {
+                this.lastExternalLoads.push({
+                  x: nBest.x0 + this.u[bestIdx * 3],
+                  y: wy,
+                  fx: 0,
+                  fy: -wheelP,
+                  label: `${(wheelP / 1000).toFixed(0)} kN`,
+                  kind: 'bridge-load',
+                });
+              }
+            } else {
+              // Out of intact structure bounds -> withdraw wheel load cleanly!
+              anyUnsupported = true;
+              wheelsOut.push({
+                x: wx,
+                y: v.y,
+                force: 0,
+                supported: false,
+                memberId: null,
+              });
+            }
+          } else {
+            // Broken Deck member beneath wheel OR drove outside valid Deck span ->
+            // IMMEDIATELY withdraw this wheel's external load and mark vehicle unsupported (ZERO NaN)!
+            anyUnsupported = true;
+            wheelsOut.push({
+              x: wx,
+              y: v.y,
+              force: 0,
+              supported: false,
+              memberId: null,
+            });
           }
         }
-        if (bestIdx >= 0) {
-          fExt[bestIdx * 3 + 1] -= P;
-          const nBest = this.nodes[bestIdx];
-          this.bridgeState.loadY = nBest.y0 + this.u[bestIdx * 3 + 1];
-          this.lastExternalLoads.push({
-            x: nBest.x0 + this.u[bestIdx * 3],
-            y: this.bridgeState.loadY,
-            fx: 0,
-            fy: -P,
-            label: `${(P / 1000).toFixed(0)} kN`,
-            kind: 'bridge-load',
-          });
+
+        v.wheels = wheelsOut;
+        v.status = anyUnsupported ? 'unsupported' : 'active';
+
+        const supportedWheels = wheelsOut.filter((w) => w.supported);
+        if (supportedWheels.length === 2) {
+          v.y = 0.5 * (supportedWheels[0].y + supportedWheels[1].y);
+          v.tiltRad = Math.atan2(
+            supportedWheels[1].y - supportedWheels[0].y,
+            Math.max(1e-4, supportedWheels[1].x - supportedWheels[0].x)
+          );
+        } else if (supportedWheels.length === 1) {
+          v.y = supportedWheels[0].y;
+          v.tiltRad = singleSlopeRad;
         }
       }
+
+      this._syncPrimaryBridgeSummary();
+    } else if (this.bridgeState) {
+      this._syncPrimaryBridgeSummary();
     }
   }
 
@@ -1035,9 +1330,19 @@ export class FrameFemBackend extends SimulationBackend {
         midMoment: el.midMoment,
         maxMoment: el.maxMoment,
         yieldMoment: el.yieldMoment,
-        interiorLoad: el.interiorLoad
-          ? { xi: el.interiorLoad.xi, q: el.interiorLoad.q, EI: el.E * el.inertia }
-          : null,
+        interiorLoad:
+          el.interiorLoads.length > 0
+            ? {
+                xi: el.interiorLoads[0].xi,
+                q: el.interiorLoads[0].q,
+                EI: el.E * el.inertia,
+              }
+            : null,
+        interiorLoads: el.interiorLoads.map((il) => ({
+          xi: il.xi,
+          q: il.q,
+          EI: el.E * el.inertia,
+        })),
         axialStress: el.axialStress,
         bendingStress: el.bendingStress,
         combinedStress: el.combinedStress,
@@ -1148,7 +1453,15 @@ export class FrameFemBackend extends SimulationBackend {
       nodes: nodesOut,
       members: membersOut,
       externalLoads: this.lastExternalLoads.map((l) => ({ ...l })),
-      bridgeState: this.bridgeState ? { ...this.bridgeState } : null,
+      bridgeState: this.bridgeState
+        ? {
+            ...this.bridgeState,
+            vehicles: this.bridgeState.vehicles.map((v) => ({
+              ...v,
+              wheels: v.wheels.map((w) => ({ ...w })),
+            })),
+          }
+        : null,
       pressState: this.pressState
         ? {
             ...this.pressState,
