@@ -1,12 +1,27 @@
 {
   "name": "fem-mechanics-lab",
   "version": "2.0.0",
-  "description": "Playable 2D Finite Element Structural Mechanics Sandbox Lab (V2: Dual Static/Dynamic Solver, BMD View & Hinges, CAD Ghost Stamp/Mirror/Arc)",
+  "description": "Playable 2D Finite Element Structural Mechanics Sandbox Lab (Vite + Vue 3 + TypeScript + Pinia)",
   "type": "module",
   "scripts": {
-    "dev": "node server.mjs",
-    "start": "node server.mjs",
-    "build": "node build.mjs",
-    "test": "node --test tests/acceptance.test.mjs"
+    "dev": "vite",
+    "start": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:legacy": "node --test tests/acceptance.test.mjs",
+    "build:legacy": "node build.mjs"
+  },
+  "dependencies": {
+    "pinia": "^2.3.1",
+    "vue": "^3.5.13"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "@vitejs/plugin-vue": "^5.2.1",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.11",
+    "vitest": "^3.0.5"
   }
 }
