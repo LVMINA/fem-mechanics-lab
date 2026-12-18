@@ -385,10 +385,10 @@ export class FemCanvasRenderer {
   }
 
   /**
-   * Flexible Tension-Only Cable / Rope renderer:
-   * - Slack (L < L0): draws a hanging parabolic catenary curve whose vertical sag follows
-   *   arc-length conservation f = sqrt(3 * L * (L0 - L) / 8), clearly showing rope slackness!
-   * - Taut (L >= L0): draws a taut braided tension cable colored by live FEM stress/utilization.
+   * Continuous Parabolic Tension-Only Cable / Rope renderer:
+   * - Uses exact normal sag f_perp = (w * L_rest * cos(theta) * L_curr) / (8 * T) seamlessly blended
+   *   with large-slack geometric sag (strictly 0 for vertical hangers; NO artificial 0.035*L floor, NO jump at stretch=0).
+   * - Smoothly cross-fades dashed slack overlay <-> solid braided tension cable by continuous tautness in [0, 1].
    */
   _drawCableMember(ctx, m, n1, n2, color, deformScale, isHovered, isSelected, showIds, showWarningGlow = true) {
     const w1 = this._nodeVisualPos(n1, deformScale);
@@ -398,21 +398,35 @@ export class FemCanvasRenderer {
 
     const cableWidth = Math.max(2.4, Math.min(6.5, (m.sizeMm / 40) * 3.4));
     const isSlack = m.status === 'slack';
+    const tautness = Math.max(0, Math.min(1, m.tautness !== undefined ? m.tautness : isSlack ? 0 : 1));
 
-    // Compute world-space parabolic sag when cable is slack (L < L0)
+    // Exact chord-normal downward unit vector n_down = (sgn(c)*s, -|c|), orthogonal to chord (c, s)
+    const dx = w2.x - w1.x;
+    const dy = w2.y - w1.y;
+    const Lvis = Math.max(1e-4, Math.hypot(dx, dy));
+    const c = dx / Lvis;
+    const s = dy / Lvis;
+    const sgnC = c >= 0 ? 1 : -1;
+    const nxDown = sgnC * s;
+    const nyDown = -Math.abs(c);
+
+    // Exact physical normal sag f_perp (uses L_rest inside solver, zero artificial floor!)
     let sagWorld = 0;
-    if (isSlack) {
+    if (m.catenarySag !== undefined) {
+      sagWorld = Math.max(0, m.catenarySag);
+    } else if (isSlack) {
+      const Lrest = m.lengthRest ?? m.length0;
       const curL = Math.hypot(n2.x - n1.x, n2.y - n1.y);
-      const excess = Math.max(0, m.length0 - curL);
-      // True arc-length-conserving sag + gentle minimum visual droop when visibly unloaded/slack
-      const physSag = Math.sqrt((3 * Math.max(0.1, curL) * excess) / 8);
-      sagWorld = Math.min(m.length0 * 0.35, Math.max(m.length0 * 0.035, physSag * Math.sqrt(Math.max(1, deformScale * 0.5))));
+      const excess = Math.max(0, Lrest - curL);
+      const alphaCos = Math.abs(c) <= 0.02 ? 0 : 1;
+      sagWorld = alphaCos * Math.min(Lrest * 0.45, Math.sqrt((3 * Math.max(0.02, curL) * excess) / 8));
     }
 
-    const midWorldX = 0.5 * (w1.x + w2.x);
-    const midWorldY = 0.5 * (w1.y + w2.y) - sagWorld; // Gravity pulls slack rope downward (-y in world)
-    const ctrlWorldY = 0.5 * (w1.y + w2.y) - sagWorld * 2.0; // Quadratic Bezier control point so midpoint hits sagWorld
-    const ctrlScreen = this.worldToScreen(midWorldX, ctrlWorldY);
+    const midWorldX = 0.5 * (w1.x + w2.x) + nxDown * sagWorld;
+    const midWorldY = 0.5 * (w1.y + w2.y) + nyDown * sagWorld;
+    const ctrlWorldX = 0.5 * (w1.x + w2.x) + nxDown * sagWorld * 2.0;
+    const ctrlWorldY = 0.5 * (w1.y + w2.y) + nyDown * sagWorld * 2.0;
+    const ctrlScreen = this.worldToScreen(ctrlWorldX, ctrlWorldY);
     const midScreen = this.worldToScreen(midWorldX, midWorldY);
 
     ctx.save();
@@ -421,7 +435,7 @@ export class FemCanvasRenderer {
     const traceCable = () => {
       ctx.beginPath();
       ctx.moveTo(p1.x, p1.y);
-      if (isSlack) {
+      if (sagWorld > 1e-4) {
         ctx.quadraticCurveTo(ctrlScreen.x, ctrlScreen.y, p2.x, p2.y);
       } else {
         ctx.lineTo(p2.x, p2.y);
@@ -429,7 +443,7 @@ export class FemCanvasRenderer {
     };
 
     const pulse = 0.5 + 0.5 * Math.sin(this.animPhase * 2.4);
-    if (showWarningGlow && !isSlack && (m.warning || m.activePlastic)) {
+    if (showWarningGlow && tautness > 0.2 && (m.warning || m.activePlastic)) {
       ctx.strokeStyle = `rgba(251, 146, 60, ${(0.32 + 0.36 * pulse).toFixed(2)})`;
       ctx.lineWidth = cableWidth + 7 + 2.5 * pulse;
       traceCable();
@@ -443,19 +457,25 @@ export class FemCanvasRenderer {
       ctx.stroke();
     }
 
-    // Main cable stroke
+    // Continuous solid-to-dashed cross-fade by tautness in [0, 1] (zero binary jump!)
     ctx.strokeStyle = color;
     ctx.lineWidth = cableWidth;
-    if (isSlack) {
-      ctx.setLineDash([5, 4]);
-    }
+    ctx.globalAlpha = 0.26 + 0.74 * tautness;
     traceCable();
     ctx.stroke();
-    ctx.setLineDash([]);
 
-    // Braided highlight strand for taut cables so player immediately distinguishes cables from steel beams
-    if (!isSlack) {
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.32)';
+    if (tautness < 0.98) {
+      ctx.globalAlpha = (1 - tautness) * 0.92;
+      ctx.setLineDash([5, 4]);
+      traceCable();
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    // Braided highlight strand smoothly fades in as tension builds
+    if (tautness > 0.04) {
+      ctx.globalAlpha = tautness * 0.34;
+      ctx.strokeStyle = '#ffffff';
       ctx.lineWidth = 1.1;
       ctx.setLineDash([3, 5]);
       traceCable();
@@ -463,8 +483,14 @@ export class FemCanvasRenderer {
       ctx.setLineDash([]);
     }
 
+    ctx.globalAlpha = 1.0;
+
     if (showIds || isHovered || isSelected) {
-      const tag = isSlack ? `${m.id} 松弛(0kN)` : `${m.id} 索 ${(m.utilization * 100).toFixed(0)}%`;
+      const tag = isSlack
+        ? `${m.id} 松弛(0kN)`
+        : tautness < 0.75
+          ? `${m.id} 索 ${(m.axialForce / 1000).toFixed(1)}kN`
+          : `${m.id} 索 ${(m.utilization * 100).toFixed(0)}%`;
       ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
       const tw = ctx.measureText(tag).width + 8;
       ctx.fillStyle = 'rgba(11, 16, 23, 0.88)';

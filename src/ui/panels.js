@@ -92,8 +92,9 @@ export function renderInspectorHtml(frameState, target, viewMode) {
         <div class="kv"><span>名义轴向应力 σ_a</span><strong>${(m.axialStress / 1e6).toFixed(2)} MPa</strong></div>
         ${
           m.tensionOnly
-            ? `<div class="kv"><span>抗弯 / 抗压特性</span><strong>柔性单拉 (M=0, 受压即松弛)</strong></div>
-               <div class="kv"><span>松弛余长 / 预拉力</span><strong>+${m.slackPct || 0}% / ${m.prestressPct || 0}% Ty</strong></div>`
+            ? `<div class="kv"><span>抗弯 / 抗压特性</span><strong>柔性单拉 (M=0, ${m.catenaryActive ? '闭合抛物线悬链' : '双线性退化'})</strong></div>
+               <div class="kv"><span>松弛余长 / 预拉力</span><strong>+${m.slackPct || 0}% / ${m.prestressPct || 0}% Ty</strong></div>
+               <div class="kv"><span>法向垂度 f⊥ / E_eq/E</span><strong>${((m.catenarySag || 0) * 1000).toFixed(1)} mm / ${((m.ernstRatio || 0) * 100).toFixed(1)}%</strong></div>`
             : `
               <div class="kv"><span>端弯矩 M₁ / M₂</span><strong>${(m.moment1 / 1000).toFixed(2)} / ${(m.moment2 / 1000).toFixed(2)} kN·m</strong></div>
               <div class="kv"><span>构件最大弯矩 M_max</span><strong class="text-amber">${((m.maxMoment || 0) / 1000).toFixed(2)} kN·m</strong></div>
@@ -104,7 +105,7 @@ export function renderInspectorHtml(frameState, target, viewMode) {
             `
         }
         <div class="kv"><span>综合强度利用率 η</span><strong class="${m.utilization >= 0.85 ? 'text-danger' : ''}">${(m.utilization * 100).toFixed(1)}%</strong></div>
-        <div class="kv"><span>当前长度 / 原长</span><strong>${m.length.toFixed(4)} / ${m.length0.toFixed(4)} m</strong></div>
+        <div class="kv"><span>当前弦长 / 真实原长</span><strong>${m.length.toFixed(4)} / ${(m.lengthRest ?? m.length0).toFixed(4)} m</strong></div>
       </div>
     `;
   }
@@ -425,8 +426,8 @@ export function renderSettingsHtml(activeTab, settings) {
         <p>直接由约束自由度处的节点内力平衡算出。绿色竖向箭头为竖向反力 Ry，青色水平箭头为水平反力 Rx，用于直观验证静力平衡。</p>
       </div>
       <div class="wiki-entry">
-        <div class="wiki-entry-head"><i class="sw-slack"></i><span>虚垂弧（松弛缆绳 0 kN）</span></div>
-        <p>高强钢拉索与柔性尼龙绳索仅承受拉力（零抗压、零抗弯）。当两端距离小于原长时进入松弛态（Slack），轴力严格归零并按弧长守恒绘出自然下垂虚弧。</p>
+        <div class="wiki-entry-head"><i class="sw-slack"></i><span>连续悬垂弧（弹性抛物线缆绳）</span></div>
+        <p>高强钢拉索与柔性尼龙绳索仅承受拉力（零抗压、零抗弯）。勾选自重时按闭合弹性抛物线相容方程与解析 Ernst 切线刚度连续求解，垂度 f⊥ = w·L_rest·cosθ·L_curr / (8T) 与线型虚实随张力平滑过渡；关闭自重、垂直吊索或极端松弛塌缩时平滑退化至双线性松弛逻辑。</p>
       </div>
       <div class="wiki-entry">
         <div class="wiki-entry-head"><i class="sw" style="background:rgba(249,115,22,0.45);border:1.5px solid #f97316;"></i><span>弯矩包络面（BMD 受拉侧）</span></div>
