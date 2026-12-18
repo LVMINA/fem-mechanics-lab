@@ -163,6 +163,106 @@ export function hasDuplicateMember(blueprint: LabBlueprint, n1: string, n2: stri
 }
 
 /**
+ * Trace a connected smooth polyline of same-material members starting from `startMemberId`.
+ * Walks outward from both endpoints, picking the smoothest same-material continuation within `maxAngleDeg`
+ * (when starting on a Deck member, restricts continuation to Deck members so full bridge decks select cleanly
+ * without leaking into steel web verticals or inclined end posts).
+ */
+export function findContinuousPolylineMembers(
+  blueprint: LabBlueprint,
+  startMemberId: string,
+  maxAngleDeg = 35
+): string[] {
+  const start = blueprint.members.find((m) => m.id === startMemberId);
+  if (!start) return [];
+
+  const nodeMap = new Map<string, BlueprintNode>();
+  for (const n of blueprint.nodes) nodeMap.set(n.id, n);
+
+  const adj = new Map<string, BlueprintMember[]>();
+  for (const m of blueprint.members) {
+    if (!adj.has(m.n1)) adj.set(m.n1, []);
+    if (!adj.has(m.n2)) adj.set(m.n2, []);
+    adj.get(m.n1)!.push(m);
+    adj.get(m.n2)!.push(m);
+  }
+
+  const targetMat = start.materialId || 'steel';
+  const restrictDeck = Boolean(start.isDeck);
+  const visited = new Set<string>([start.id]);
+  const cosThreshold = Math.cos((Math.max(1, Math.min(89, maxAngleDeg)) * Math.PI) / 180);
+
+  const unitVec = (fromId: string, toId: string): { ux: number; uy: number } | null => {
+    const a = nodeMap.get(fromId);
+    const b = nodeMap.get(toId);
+    if (!a || !b) return null;
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const L = Math.hypot(dx, dy);
+    if (L < 1e-6) return null;
+    return { ux: dx / L, uy: dy / L };
+  };
+
+  const walk = (prevNodeId: string, currNodeId: string): string[] => {
+    const collected: string[] = [];
+    let pNode = prevNodeId;
+    let cNode = currNodeId;
+
+    for (let guard = 0; guard < blueprint.members.length; guard++) {
+      const dirIn = unitVec(pNode, cNode);
+      if (!dirIn) break;
+      const incident = adj.get(cNode) || [];
+      let bestMember: BlueprintMember | null = null;
+      let bestOtherNode: string | null = null;
+      let bestDot = cosThreshold;
+
+      for (const cand of incident) {
+        if (visited.has(cand.id)) continue;
+        if ((cand.materialId || 'steel') !== targetMat) continue;
+        if (restrictDeck && !cand.isDeck) continue;
+        const nextNode = cand.n1 === cNode ? cand.n2 : cand.n1;
+        const dirOut = unitVec(cNode, nextNode);
+        if (!dirOut) continue;
+        const dot = dirIn.ux * dirOut.ux + dirIn.uy * dirOut.uy;
+        if (dot >= bestDot) {
+          bestDot = dot;
+          bestMember = cand;
+          bestOtherNode = nextNode;
+        }
+      }
+
+      if (!bestMember || !bestOtherNode) break;
+      visited.add(bestMember.id);
+      collected.push(bestMember.id);
+      pNode = cNode;
+      cNode = bestOtherNode;
+    }
+    return collected;
+  };
+
+  const leftChain = walk(start.n2, start.n1).reverse();
+  const rightChain = walk(start.n1, start.n2);
+  return [...leftChain, start.id, ...rightChain];
+}
+
+/**
+ * Filter live members that are at or above the high-risk danger threshold (eta >= 85%, active yielding, or buckled).
+ */
+export function findHighRiskMemberIds(
+  members: Array<{ id: string; status: string; utilization: number; activePlastic?: boolean }>,
+  threshold = 0.85
+): string[] {
+  const out: string[] = [];
+  for (const m of members) {
+    if (m.status === 'fractured') continue;
+    if (m.utilization >= threshold || Boolean(m.activePlastic) || m.status === 'buckled') {
+      out.push(m.id);
+    }
+  }
+  return out;
+}
+
+/**
  * Split an existing member at world coordinate (wx, wy) by inserting a new node
  * and replacing the original member with two matching sub-members.
  */

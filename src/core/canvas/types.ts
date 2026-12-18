@@ -11,7 +11,7 @@ import type {
 import type { LabBlueprint, SupportType } from '../schema.ts';
 import type { RunSnapshot } from '../snapshot.ts';
 
-export type CanvasViewMode = 'utilization' | 'axial' | 'moment';
+export type CanvasViewMode = 'utilization' | 'axial' | 'moment' | 'delta';
 export type EditorTool = 'select' | 'node' | 'member' | 'arc' | 'support' | 'joint' | 'delete';
 export type MarqueeMode = 'replace' | 'add' | 'subtract';
 export type SelectMode = 'replace' | 'toggle' | 'subtract';
@@ -118,6 +118,9 @@ export interface EditorCallbacks {
   onBeginDragVehicle: (vehicleId: string) => void;
   onDragVehicle: (vehicleId: string, wx: number, shiftSnap: boolean) => void;
   onEndDragVehicle: () => void;
+  onDoubleClickMember?: (memberId: string) => void;
+  onDragStateChange?: (dragging: boolean) => void;
+  onCameraChange?: () => void;
 }
 
 export type SupportBrush = SupportType;

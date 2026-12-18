@@ -333,14 +333,25 @@ function onSliderEnd(): void {
           <strong id="member-prop-title">2. 构件力学属性</strong>
           <span v-if="isSelectionContext" class="ctx-sel-tag mono">已选 {{ editorStore.selectedMemberCount }} 根</span>
         </div>
-        <button
-          id="btn-select-same-mat"
-          class="btn-link"
-          title="选中所有与当前材质相同的构件，便于批量改截面/换材"
-          @click="labController.selectSameMaterial()"
-        >
-          全选同材
-        </button>
+        <div class="smart-select-links">
+          <button
+            id="btn-select-same-mat"
+            class="btn-link"
+            title="选中所有与当前材质相同的构件，便于批量改截面/换材"
+            @click="labController.selectSameMaterial()"
+          >
+            全选同材
+          </button>
+          <span class="link-sep">·</span>
+          <button
+            id="btn-select-danger"
+            class="btn-link btn-link-warn"
+            title="一键框选所有高危/预警/屈服/屈曲构件 (η ≥ 85%)，方便直接 +10% 加强"
+            @click="labController.selectHighRiskMembers(0.85)"
+          >
+            高危(η≥85%)
+          </button>
+        </div>
       </div>
 
       <div class="props-body">
@@ -905,8 +916,10 @@ function onSliderEnd(): void {
 
 .prop-context-banner {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
+  gap: 4px 6px;
   padding: 7px 10px;
   font-size: 12px;
   border-bottom: 1px solid var(--border);
@@ -1222,5 +1235,36 @@ function onSliderEnd(): void {
   border-color: var(--accent) !important;
   color: #f0f9ff !important;
   font-weight: 600;
+}
+
+.smart-select-links {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.smart-select-links .btn-link {
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.ctx-title {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.link-sep {
+  color: var(--text-muted);
+  font-size: 10px;
+  opacity: 0.6;
+}
+
+.btn-link-warn {
+  color: #fb923c !important;
+}
+
+.btn-link-warn:hover {
+  color: #fdba74 !important;
 }
 </style>

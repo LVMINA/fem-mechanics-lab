@@ -19,10 +19,11 @@ const showCable1xHint = computed(
   () => telemetryStore.hasLargeSagCable && editorStore.deformScale > 1
 );
 
-const viewModes: Array<{ id: ViewMode; label: string }> = [
-  { id: 'utilization', label: '强度利用率 η' },
-  { id: 'axial', label: '拉压轴力 N' },
-  { id: 'moment', label: '弯矩 M' },
+const viewModes: Array<{ id: ViewMode; label: string; title?: string }> = [
+  { id: 'utilization', label: '强度利用率 η', title: '按综合强度/屈曲利用率 0%~100% 着色' },
+  { id: 'axial', label: '拉压轴力 N', title: '蓝=受压 · 灰=零力 · 红=受拉' },
+  { id: 'moment', label: '弯矩 M', title: '受拉侧绘制弯矩包络面 (BMD)' },
+  { id: 'delta', label: 'Δη 迁移', title: '对照快照 A 显示每根杆件的传力增减热图 (Δη = η_B - η_A)' },
 ];
 
 const solverModes: Array<{ id: SolverMode; label: string; title: string }> = [

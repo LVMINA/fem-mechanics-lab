@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { useEditorStore } from '../stores/editorStore';
 import { useSaveStore } from '../stores/saveStore';
 import { labController } from '../bridge/labController';
-import type { SaveMetadata } from '../core/schema';
+import { SCHEMA_VERSION, type SaveMetadata } from '../core/schema';
 
 const editorStore = useEditorStore();
 const saveStore = useSaveStore();
@@ -147,7 +147,7 @@ onBeforeUnmount(() => {
           <div class="save-card-head">
             <strong>保存当前蓝图</strong>
             <span class="mono save-meta-chip">
-              {{ sceneLabel(editorStore.scene) }} · {{ editorStore.nodeCount }} 节点 · {{ editorStore.memberCount }} 构件 · schema v1
+              {{ sceneLabel(editorStore.scene) }} · {{ editorStore.nodeCount }} 节点 · {{ editorStore.memberCount }} 构件 · schema v{{ SCHEMA_VERSION }}
             </span>
           </div>
 

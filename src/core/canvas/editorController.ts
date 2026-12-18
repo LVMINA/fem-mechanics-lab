@@ -335,6 +335,7 @@ export class CanvasEditorController {
           };
           this.canvas.style.cursor = 'grabbing';
           this.canvas.setPointerCapture(e.pointerId);
+          this.cb.onDragStateChange?.(true);
           return;
         }
 
@@ -399,6 +400,7 @@ export class CanvasEditorController {
           };
           this._updateCursorStyle();
           this.canvas.setPointerCapture(e.pointerId);
+          this.cb.onDragStateChange?.(true);
           return;
         }
 
@@ -433,6 +435,7 @@ export class CanvasEditorController {
             };
             this.canvas.style.cursor = 'crosshair';
             this.canvas.setPointerCapture(e.pointerId);
+            this.cb.onDragStateChange?.(true);
           }
           return;
         }
@@ -652,6 +655,7 @@ export class CanvasEditorController {
             this.renderer.camera.centerX = this.dragging.origCenterX - dx;
             this.renderer.camera.centerY = this.dragging.origCenterY + dy;
             this.cb.onRenderRequest();
+            this.cb.onCameraChange?.();
             return;
           }
           if (this.dragging.kind === 'marquee') {
@@ -683,6 +687,7 @@ export class CanvasEditorController {
               }
               this.cb.onBeginDragNode();
               this.dragging.moved = true;
+              this.cb.onDragStateChange?.(true);
               this._updateCursorStyle();
             }
 
@@ -759,6 +764,7 @@ export class CanvasEditorController {
       const prevDrag = this.dragging;
       this.dragging = null;
       this._updateCursorStyle();
+      this.cb.onDragStateChange?.(false);
 
       if (prevDrag.kind === 'pan' && prevDrag.button === 2 && prevDrag.movedPx < 6) {
         if (this.cancelOverlayModes()) {
@@ -821,8 +827,24 @@ export class CanvasEditorController {
         const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
         this.renderer.viewport.zoomAtScreenPoint(pos.x, pos.y, factor);
         this.cb.onRenderRequest();
+        this.cb.onCameraChange?.();
       },
       { passive: false, signal: sig }
+    );
+
+    // Double-click member -> continuous same-material polyline selection!
+    this.canvas.addEventListener(
+      'dblclick',
+      (e: MouseEvent) => {
+        if (this.tool !== 'select' || this.hasActiveOverlayMode()) return;
+        const pos = this._getMousePos(e);
+        const ctx = this.cb.getContext();
+        const hit = this.renderer.hitTest(pos.x, pos.y, ctx.frameState, ctx.deformScale);
+        if (hit?.type === 'member') {
+          this.cb.onDoubleClickMember?.(hit.id);
+        }
+      },
+      { signal: sig }
     );
   }
 }

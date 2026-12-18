@@ -21,6 +21,8 @@ import {
   createEmptyBlueprint,
   deepClone,
   extractSelectionSubgraph,
+  findContinuousPolylineMembers,
+  findHighRiskMemberIds,
   type SelectionSubgraph,
 } from '../core/blueprint';
 import {
@@ -45,6 +47,7 @@ import {
 import type {
   EditTool,
   EditorStateSyncPayload,
+  FloatingCapsulePayload,
   ViewMode,
 } from '../stores/editorStore';
 import type {
@@ -136,6 +139,7 @@ class LabController {
   private baselineSnapshot: RunSnapshot | null = null;
   private pendingSliderSnapshot: LabBlueprint | null = null;
   private pendingVehicleDragSnapshot: LabBlueprint | null = null;
+  private isCanvasDragging = false;
   private modalBlocked = false;
 
   private newMemberDefaults = {
@@ -292,6 +296,20 @@ class LabController {
             }
           }
         },
+        onDoubleClickMember: (memberId: string) => {
+          this.selectContinuousPolyline(memberId);
+        },
+        onDragStateChange: (dragging: boolean) => {
+          if (this.isCanvasDragging !== dragging) {
+            this.isCanvasDragging = dragging;
+            this.pushEditorState();
+          }
+        },
+        onCameraChange: () => {
+          if (this.selectedMemberIds.size > 0 || this.selectedItem) {
+            this.pushEditorState();
+          }
+        },
       })
     );
 
@@ -301,6 +319,9 @@ class LabController {
       this.resizeObserver = markRaw(
         new ResizeObserver(() => {
           this.renderer?.resize();
+          if (this.selectedMemberIds.size > 0 || this.selectedItem) {
+            this.pushEditorState();
+          }
         })
       );
       this.resizeObserver.observe(container);
@@ -502,6 +523,9 @@ class LabController {
 
   fitView(): void {
     this.renderer?.fitBlueprint(this.blueprint);
+    if (this.selectedMemberIds.size > 0 || this.selectedItem) {
+      this.pushEditorState();
+    }
   }
 
   private _loadBlueprintInternal(bp: LabBlueprint, resetHistory: boolean): void {
@@ -811,6 +835,50 @@ class LabController {
     this.pushEditorState();
     this.pushTelemetryNow();
     this._showToast(`已选中全部 ${matched.length} 根「${getMaterial(targetMatId).shortName}」构件，可批量改截面/材质`);
+  }
+
+  selectHighRiskMembers(threshold = 0.85): void {
+    const st = this.backend.getFrameState();
+    const highRiskIds = findHighRiskMemberIds(st?.members || [], threshold);
+    if (highRiskIds.length === 0) {
+      this._showToast('当前没有高危预警构件 (η ≥ 85% / 屈服 / 屈曲)');
+      return;
+    }
+    this.selectedMemberIds = new Set(highRiskIds);
+    this.selectedItem = { type: 'member', id: highRiskIds[0] };
+    this.pushEditorState();
+    this.pushTelemetryNow();
+    this._showToast(`已选中 ${highRiskIds.length} 根高危预警构件 (η ≥ 85%)，可直接点击 +10% 加强截面`);
+  }
+
+  selectContinuousPolyline(memberId: string): void {
+    const chain = findContinuousPolylineMembers(this.blueprint, memberId, 35);
+    if (chain.length === 0) return;
+    this.selectedMemberIds = new Set(chain);
+    this.selectedItem = { type: 'member', id: memberId };
+    this.pushEditorState();
+    this.pushTelemetryNow();
+    this._showToast(
+      chain.length > 1
+        ? `已连续选中 ${chain.length} 根相连同材构件（支持 -10% / +10% 批量调粗细）`
+        : `已选中构件 ${memberId}`
+    );
+  }
+
+  cycleNodeSupport(nodeId: string): void {
+    if (this.simPhase !== 'editing') {
+      this.resetToBlueprint(false);
+    }
+    const node = this.blueprint.nodes.find((n) => n.id === nodeId);
+    if (!node) return;
+    const order: SupportType[] = ['none', 'pin', 'roller', 'fixed'];
+    const nextIdx = (order.indexOf(node.support || 'none') + 1) % order.length;
+    this.history.push(deepClone(this.blueprint));
+    node.support = order[nextIdx];
+    this._reinitBackendFromBlueprint();
+    this.pushEditorState();
+    this.pushTelemetryNow();
+    this._showToast(`节点 ${nodeId} 支座已切换为：${SUPPORT_LABELS[node.support]}`);
   }
 
   toggleNodeJointType(nodeId: string): void {
@@ -1541,9 +1609,87 @@ class LabController {
         const ms = this.backend.getFrameState()?.pressState?.manualStroke;
         return ms !== null && ms !== undefined ? ms * 1000 : null;
       })(),
+      floatingCapsule: this._computeFloatingCapsule(liveVehicles, propIsDeck, propIsCable),
     };
 
     this.hooks.onEditorSync(payload);
+  }
+
+  private _computeFloatingCapsule(
+    liveVehicles: VehicleDef[],
+    propIsDeck: boolean,
+    propIsCable: boolean
+  ): FloatingCapsulePayload | null {
+    if (
+      !this.renderer ||
+      this.isCanvasDragging ||
+      this.modalBlocked ||
+      this.editor?.hasActiveOverlayMode() ||
+      this.editor?.arcState?.p1
+    ) {
+      return null;
+    }
+    if (this.selectedMemberIds.size === 0 && !this.selectedItem) {
+      return null;
+    }
+
+    const bounds = this.renderer.getSelectionScreenBounds(
+      this.backend.getFrameState(),
+      this.deformScale,
+      this.selectedItem,
+      this.selectedMemberIds
+    );
+    if (!bounds) return null;
+
+    const anchorX = 0.5 * (bounds.minX + bounds.maxX);
+    // Place above selection bounding box; flip slightly below if too close to top edge
+    const anchorY = bounds.minY > 62 ? bounds.minY - 12 : Math.min(bounds.canvasH - 64, bounds.maxY + 46);
+
+    if (this.selectedMemberIds.size > 0) {
+      return {
+        kind: 'members',
+        count: this.selectedMemberIds.size,
+        isDeck: propIsDeck,
+        canToggleDeck: this.experimentType === 'bridge' && !propIsCable,
+        x: anchorX,
+        y: anchorY,
+        canvasW: bounds.canvasW,
+        canvasH: bounds.canvasH,
+      };
+    }
+
+    if (this.selectedItem?.type === 'node') {
+      const node = this.blueprint.nodes.find((n) => n.id === this.selectedItem!.id);
+      if (!node) return null;
+      return {
+        kind: 'node',
+        nodeId: node.id,
+        jointType: node.jointType === 'hinge' ? 'hinge' : 'rigid',
+        support: node.support || 'none',
+        x: anchorX,
+        y: anchorY,
+        canvasW: bounds.canvasW,
+        canvasH: bounds.canvasH,
+      };
+    }
+
+    if (this.selectedItem?.type === 'vehicle') {
+      const veh = liveVehicles.find((v) => v.id === this.selectedItem!.id);
+      if (!veh) return null;
+      return {
+        kind: 'vehicle',
+        vehicleId: veh.id,
+        name: veh.name,
+        weightKn: veh.weightKn,
+        moving: veh.moving,
+        x: anchorX,
+        y: anchorY,
+        canvasW: bounds.canvasW,
+        canvasH: bounds.canvasH,
+      };
+    }
+
+    return null;
   }
 
   pushTelemetryNow(): void {
@@ -1599,7 +1745,7 @@ class LabController {
             status: m.status,
             statusText: stBadge.text,
             statusBadgeClass: stBadge.cls,
-            displayColor: getMemberDisplayColor(m, this.viewMode, maxAbsAxial),
+            displayColor: getMemberDisplayColor(m, this.viewMode, maxAbsAxial, this.baselineSnapshot),
             axialForceKn: m.axialForce / 1000,
             axialSignLabel,
             axialStressMpa: m.axialStress / 1e6,

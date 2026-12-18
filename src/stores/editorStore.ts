@@ -2,12 +2,46 @@ import { defineStore } from 'pinia';
 import type {
   ExperimentType,
   FailureMode,
+  JointType,
   SolverMode,
   SupportType,
   VehicleDef,
 } from '../core/schema';
 
-export type ViewMode = 'utilization' | 'axial' | 'moment';
+export type ViewMode = 'utilization' | 'axial' | 'moment' | 'delta';
+
+export type FloatingCapsulePayload =
+  | {
+      kind: 'members';
+      count: number;
+      isDeck: boolean;
+      canToggleDeck: boolean;
+      x: number;
+      y: number;
+      canvasW: number;
+      canvasH: number;
+    }
+  | {
+      kind: 'node';
+      nodeId: string;
+      jointType: JointType;
+      support: SupportType;
+      x: number;
+      y: number;
+      canvasW: number;
+      canvasH: number;
+    }
+  | {
+      kind: 'vehicle';
+      vehicleId: string;
+      name: string;
+      weightKn: number;
+      moving: boolean;
+      x: number;
+      y: number;
+      canvasW: number;
+      canvasH: number;
+    };
 export type EditTool = 'select' | 'node' | 'member' | 'arc' | 'support' | 'joint' | 'delete';
 export type InfoModalType = null | 'disclosure' | 'settings' | 'roadmap';
 export type SettingsTabType = 'options' | 'wiki';
@@ -72,6 +106,9 @@ export interface EditorStateSyncPayload {
   pressSpeedMmS: number;
   maxStrokeMm: number;
   manualStrokeMm: number | null;
+
+  // Floating selection mini-capsule (screen-space plain coordinates, null when hidden)
+  floatingCapsule: FloatingCapsulePayload | null;
 }
 
 /**
@@ -138,6 +175,8 @@ export const useEditorStore = defineStore('editor', {
     pressSpeedMmS: 10,
     maxStrokeMm: 140,
     manualStrokeMm: null as number | null,
+
+    floatingCapsule: null as FloatingCapsulePayload | null,
 
     // Modal state
     saveModalOpen: false,

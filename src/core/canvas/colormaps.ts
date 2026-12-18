@@ -4,7 +4,15 @@
  */
 
 import type { MemberFrameState } from '../backendInterface.ts';
+import type { RunSnapshot } from '../snapshot.ts';
 import type { CanvasViewMode } from './types.ts';
+
+export type DeltaEtaStatus = 'no-baseline' | 'added' | 'compared';
+
+export interface DeltaEtaResult {
+  kind: DeltaEtaStatus;
+  deltaEta: number;
+}
 
 interface ColorStop {
   t: number;
@@ -63,6 +71,67 @@ const MOMENT_STOPS: ColorStop[] = [
   { t: 0.8, c: [251, 146, 60] },   // 80% orange
   { t: 1.0, c: [239, 68, 68] },    // 100% My crimson
 ];
+
+// Bidirectional Load-Path Migration (Delta Eta = Eta_B - Eta_A):
+// -50% Deep Blue -> -2% Pale Cyan -> Neutral Slate -> +2% Warm Orange -> +50% Deep Crimson
+const DELTA_STOPS: ColorStop[] = [
+  { t: 0.0, c: [29, 78, 216] },    // -50% Strong unloading (deep blue)
+  { t: 0.35, c: [56, 189, 248] },  // Moderate unloading (pale cyan)
+  { t: 0.48, c: [71, 85, 105] },   // Neutral deadband (-2%..+2%)
+  { t: 0.52, c: [71, 85, 105] },   // Neutral deadband (-2%..+2%)
+  { t: 0.65, c: [251, 146, 60] },  // Moderate load pickup (warm orange)
+  { t: 1.0, c: [220, 38, 38] },    // +50% Heavy load pickup (deep crimson)
+];
+
+const DELTA_DEADBAND = 0.02;
+const DELTA_FULL_SCALE = 0.50;
+
+export function computeMemberDeltaEta(
+  member: Pick<MemberFrameState, 'id' | 'utilization'>,
+  baselineSnapshot: Pick<RunSnapshot, 'memberUtilMap'> | null | undefined
+): DeltaEtaResult {
+  if (!baselineSnapshot || !baselineSnapshot.memberUtilMap) {
+    return { kind: 'no-baseline', deltaEta: 0 };
+  }
+  const prevUtil = baselineSnapshot.memberUtilMap[member.id];
+  if (prevUtil === undefined) {
+    return { kind: 'added', deltaEta: member.utilization };
+  }
+  return { kind: 'compared', deltaEta: member.utilization - prevUtil };
+}
+
+export function getDeltaEtaColor(
+  member: Pick<MemberFrameState, 'id' | 'status' | 'utilization'>,
+  baselineSnapshot: Pick<RunSnapshot, 'memberUtilMap'> | null | undefined
+): string {
+  if (member.status === 'fractured') {
+    return '#64748b';
+  }
+  const info = computeMemberDeltaEta(member, baselineSnapshot);
+  if (info.kind === 'no-baseline') {
+    return '#475569';
+  }
+  if (info.kind === 'added') {
+    return '#10b981'; // Newly added member stands out in emerald-cyan
+  }
+  if (Math.abs(info.deltaEta) <= DELTA_DEADBAND) {
+    return '#475569'; // Neutral dark slate recedes into background
+  }
+  if (info.deltaEta > DELTA_DEADBAND) {
+    const f = Math.max(0, Math.min(1, (info.deltaEta - DELTA_DEADBAND) / (DELTA_FULL_SCALE - DELTA_DEADBAND)));
+    return rgbStr(
+      lerp(251, 220, f),
+      lerp(146, 38, f),
+      lerp(60, 38, f)
+    );
+  }
+  const f = Math.max(0, Math.min(1, (-info.deltaEta - DELTA_DEADBAND) / (DELTA_FULL_SCALE - DELTA_DEADBAND)));
+  return rgbStr(
+    lerp(56, 29, f),
+    lerp(189, 78, f),
+    lerp(248, 216, f)
+  );
+}
 
 export function getUtilizationColor(
   member: Pick<MemberFrameState, 'status' | 'utilization'>
@@ -133,10 +202,11 @@ export function getMomentColorAlpha(ratio: number, alpha = 0.28): string {
 export function getMemberDisplayColor(
   member: Pick<
     MemberFrameState,
-    'status' | 'utilization' | 'axialForce' | 'tensionOnly' | 'bendingUtilization'
+    'id' | 'status' | 'utilization' | 'axialForce' | 'tensionOnly' | 'bendingUtilization'
   >,
   viewMode: CanvasViewMode,
-  maxAbsAxial: number
+  maxAbsAxial: number,
+  baselineSnapshot: Pick<RunSnapshot, 'memberUtilMap'> | null = null
 ): string {
   if (viewMode === 'axial') {
     return getAxialForceColor(member, maxAbsAxial);
@@ -144,12 +214,21 @@ export function getMemberDisplayColor(
   if (viewMode === 'moment') {
     return getMomentColor(member);
   }
+  if (viewMode === 'delta') {
+    return getDeltaEtaColor(member, baselineSnapshot);
+  }
   return getUtilizationColor(member);
 }
 
 export function getGradientCss(viewMode: CanvasViewMode): string {
   const stops =
-    viewMode === 'axial' ? AXIAL_STOPS : viewMode === 'moment' ? MOMENT_STOPS : UTIL_STOPS;
+    viewMode === 'axial'
+      ? AXIAL_STOPS
+      : viewMode === 'moment'
+        ? MOMENT_STOPS
+        : viewMode === 'delta'
+          ? DELTA_STOPS
+          : UTIL_STOPS;
   const parts = stops.map(
     (s) => `rgb(${s.c[0]},${s.c[1]},${s.c[2]}) ${(s.t * 100).toFixed(0)}%`
   );

@@ -11,7 +11,11 @@ import type {
 } from '../backendInterface.ts';
 import type { LabBlueprint, SupportType } from '../schema.ts';
 import type { RunSnapshot } from '../snapshot.ts';
-import { getMemberDisplayColor, getMomentColorAlpha } from './colormaps.ts';
+import {
+  computeMemberDeltaEta,
+  getMemberDisplayColor,
+  getMomentColorAlpha,
+} from './colormaps.ts';
 import { hitTestFrame, hitTestMembersInBox } from './hitTest.ts';
 import type {
   CameraState,
@@ -166,12 +170,47 @@ export class FemCanvasRenderer {
       const isSelected =
         (selectedItem?.type === 'member' && selectedItem.id === m.id) ||
         Boolean(selectedMemberIds && selectedMemberIds.has(m.id));
-      const color = getMemberDisplayColor(m, viewMode, maxAbsAxial);
+      const color = getMemberDisplayColor(m, viewMode, maxAbsAxial, baselineSnapshot);
+      const deltaInfo =
+        viewMode === 'delta' ? computeMemberDeltaEta(m, baselineSnapshot) : null;
+      const isDeltaAdded = Boolean(deltaInfo && deltaInfo.kind === 'added');
+      const deltaTag =
+        deltaInfo && deltaInfo.kind === 'added'
+          ? `${m.id} 新增`
+          : deltaInfo && deltaInfo.kind === 'compared'
+            ? `${m.id} ${deltaInfo.deltaEta >= 0 ? '+' : ''}${(deltaInfo.deltaEta * 100).toFixed(0)}%`
+            : null;
 
       if (m.tensionOnly) {
-        this._drawCableMember(ctx, m, n1, n2, color, deformScale, isHovered, isSelected, showIds, showWarningGlow);
+        this._drawCableMember(
+          ctx,
+          m,
+          n1,
+          n2,
+          color,
+          deformScale,
+          isHovered,
+          isSelected,
+          showIds,
+          viewMode === 'delta' ? false : showWarningGlow,
+          isDeltaAdded,
+          deltaTag
+        );
       } else {
-        this._drawRigidMember(ctx, m, n1, n2, color, deformScale, isHovered, isSelected, showIds, showWarningGlow);
+        this._drawRigidMember(
+          ctx,
+          m,
+          n1,
+          n2,
+          color,
+          deformScale,
+          isHovered,
+          isSelected,
+          showIds,
+          viewMode === 'delta' ? false : showWarningGlow,
+          isDeltaAdded,
+          deltaTag
+        );
       }
     }
 
@@ -410,7 +449,9 @@ export class FemCanvasRenderer {
     isHovered: boolean,
     isSelected: boolean,
     showIds: boolean,
-    showWarningGlow = true
+    showWarningGlow = true,
+    isDeltaAdded = false,
+    deltaTag: string | null = null
   ): void {
     const w1 = this._nodeVisualPos(n1, deformScale);
     const w2 = this._nodeVisualPos(n2, deformScale);
@@ -469,6 +510,17 @@ export class FemCanvasRenderer {
       ctx.stroke();
     }
 
+    if (isDeltaAdded) {
+      ctx.save();
+      ctx.strokeStyle = '#34d399';
+      ctx.lineWidth = cableWidth + 5;
+      ctx.setLineDash([6, 4]);
+      traceCable();
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+    }
+
     if (isHovered || isSelected) {
       ctx.strokeStyle = isSelected ? '#ffffff' : 'rgba(226, 232, 240, 0.85)';
       ctx.lineWidth = cableWidth + 4.5;
@@ -503,11 +555,13 @@ export class FemCanvasRenderer {
     ctx.globalAlpha = 1.0;
 
     if (showIds || isHovered || isSelected) {
-      const tag = isSlack
-        ? `${m.id} 松弛(0kN)`
-        : tautness < 0.75
-          ? `${m.id} 索 ${(m.axialForce / 1000).toFixed(1)}kN`
-          : `${m.id} 索 ${(m.utilization * 100).toFixed(0)}%`;
+      const tag =
+        deltaTag ??
+        (isSlack
+          ? `${m.id} 松弛(0kN)`
+          : tautness < 0.75
+            ? `${m.id} 索 ${(m.axialForce / 1000).toFixed(1)}kN`
+            : `${m.id} 索 ${(m.utilization * 100).toFixed(0)}%`);
       ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
       const tw = ctx.measureText(tag).width + 8;
       ctx.fillStyle = 'rgba(11, 16, 23, 0.88)';
@@ -531,7 +585,9 @@ export class FemCanvasRenderer {
     isHovered: boolean,
     isSelected: boolean,
     showIds: boolean,
-    showWarningGlow = true
+    showWarningGlow = true,
+    isDeltaAdded = false,
+    deltaTag: string | null = null
   ): void {
     const baseWidth = Math.max(3.5, Math.min(13, (m.sizeMm / 100) * 6.4));
     const loads = m.interiorLoads && m.interiorLoads.length > 0 ? m.interiorLoads : m.interiorLoad ? [m.interiorLoad] : [];
@@ -555,6 +611,16 @@ export class FemCanvasRenderer {
       ctx.strokeStyle = 'rgba(253, 224, 71, 0.45)';
       ctx.lineWidth = baseWidth + 7;
       this._strokePath(ctx, pts);
+    }
+
+    if (isDeltaAdded) {
+      ctx.save();
+      ctx.strokeStyle = '#34d399';
+      ctx.lineWidth = baseWidth + 5.5;
+      ctx.setLineDash([6, 4]);
+      this._strokePath(ctx, pts);
+      ctx.setLineDash([]);
+      ctx.restore();
     }
 
     if (isHovered || isSelected) {
@@ -589,7 +655,7 @@ export class FemCanvasRenderer {
 
     if (showIds || isHovered || isSelected) {
       const mid = pts[Math.floor(pts.length / 2)];
-      const tag = `${m.id} ${(m.utilization * 100).toFixed(0)}%`;
+      const tag = deltaTag ?? `${m.id} ${(m.utilization * 100).toFixed(0)}%`;
       ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
       const tw = ctx.measureText(tag).width + 8;
       ctx.fillStyle = 'rgba(11, 16, 23, 0.85)';
@@ -1646,5 +1712,60 @@ export class FemCanvasRenderer {
       deformScale,
       (wx, wy) => this.worldToScreen(wx, wy)
     );
+  }
+
+  /**
+   * Compute screen-space bounding box of the current selection for positioning FloatingCapsule.
+   */
+  getSelectionScreenBounds(
+    frameState: SimulationFrameState | null,
+    deformScale: number,
+    selectedItem: RenderState['selectedItem'],
+    selectedMemberIds: Set<string>
+  ): { minX: number; maxX: number; minY: number; maxY: number; canvasW: number; canvasH: number } | null {
+    if (!frameState) return null;
+    const nodeMap = new Map<string, NodeFrameState>();
+    for (const n of frameState.nodes) nodeMap.set(n.id, n);
+
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+
+    const expand = (sx: number, sy: number, pad = 0): void => {
+      if (sx - pad < minX) minX = sx - pad;
+      if (sx + pad > maxX) maxX = sx + pad;
+      if (sy - pad < minY) minY = sy - pad;
+      if (sy + pad > maxY) maxY = sy + pad;
+    };
+
+    if (selectedMemberIds.size > 0) {
+      for (const m of frameState.members) {
+        if (!selectedMemberIds.has(m.id)) continue;
+        const n1 = nodeMap.get(m.n1);
+        const n2 = nodeMap.get(m.n2);
+        if (!n1 || !n2) continue;
+        const p1 = this.worldToScreen(n1.x0 + n1.ux * deformScale, n1.y0 + n1.uy * deformScale);
+        const p2 = this.worldToScreen(n2.x0 + n2.ux * deformScale, n2.y0 + n2.uy * deformScale);
+        expand(p1.x, p1.y, 8);
+        expand(p2.x, p2.y, 8);
+      }
+    } else if (selectedItem?.type === 'node') {
+      const n = nodeMap.get(selectedItem.id);
+      if (n) {
+        const p = this.worldToScreen(n.x0 + n.ux * deformScale, n.y0 + n.uy * deformScale);
+        expand(p.x, p.y, 12);
+      }
+    } else if (selectedItem?.type === 'vehicle' && frameState.bridgeState) {
+      const v = frameState.bridgeState.vehicles.find((x) => x.id === selectedItem.id);
+      if (v) {
+        const wy = this._interpolateDeckVisualY(frameState, v.x, deformScale);
+        const sp = this.worldToScreen(v.x, wy);
+        expand(sp.x, sp.y - 34, 24);
+      }
+    }
+
+    if (!Number.isFinite(minX)) return null;
+    return { minX, maxX, minY, maxY, canvasW: this.width, canvasH: this.height };
   }
 }

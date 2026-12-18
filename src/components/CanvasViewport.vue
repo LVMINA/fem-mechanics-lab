@@ -4,6 +4,7 @@ import { getGradientCss } from '../core/canvas/colormaps';
 import { labController } from '../bridge/labController';
 import { useEditorStore } from '../stores/editorStore';
 import { useTelemetryStore } from '../stores/telemetryStore';
+import FloatingCapsule from './FloatingCapsule.vue';
 
 const editorStore = useEditorStore();
 const telemetryStore = useTelemetryStore();
@@ -40,6 +41,14 @@ const legendInfo = computed(() => {
       ticks: ['<5% 过滤', '25% My', '50% My', '85% My', '100% My'],
     };
   }
+  if (vm === 'delta') {
+    return {
+      gradient,
+      title: '传力迁移 Δη（蓝=卸载 · 灰=无变 · 红=增载 · 绿虚=新增）',
+      unit: '-50% ← 0% → +50%',
+      ticks: ['-50% 卸载', '-25%', '±2% 无变', '+25%', '+50% 增载'],
+    };
+  }
   return {
     gradient,
     title: '强度利用率 η（组合应力 / 屈服或欧拉屈曲极限）',
@@ -67,6 +76,19 @@ onUnmounted(() => {
 <template>
   <div class="canvas-stage" id="canvas-stage">
     <canvas ref="canvasRef" id="fem-canvas"></canvas>
+
+    <!-- Floating Selection Mini-Capsule (Members / Node / Vehicle) -->
+    <FloatingCapsule />
+
+    <!-- Delta-Eta No-Baseline Hint Banner -->
+    <div
+      v-if="editorStore.viewMode === 'delta' && !telemetryStore.hasBaseline"
+      id="delta-baseline-hint"
+      class="delta-hint-banner"
+    >
+      <span>请先保存快照 A 以对比传力迁移（Δη = η_B − η_A）</span>
+      <button class="delta-hint-btn" @click="labController.saveSnapshotA()">保存当前为快照 A</button>
+    </div>
 
     <!-- Floating Top-Right Telemetry & Magnification Honesty Badge -->
     <div class="overlay-hud overlay-top-right">
@@ -120,3 +142,40 @@ onUnmounted(() => {
     </div>
   </div>
 </template>
+
+<style scoped>
+.delta-hint-banner {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 12;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: rgba(15, 22, 33, 0.92);
+  border: 1px solid rgba(251, 146, 60, 0.55);
+  color: #fde68a;
+  font-size: 11.5px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.42);
+  backdrop-filter: blur(6px);
+  white-space: nowrap;
+}
+
+.delta-hint-btn {
+  border: 1px solid rgba(56, 189, 248, 0.55);
+  background: rgba(56, 189, 248, 0.18);
+  color: #e0f2fe;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.delta-hint-btn:hover {
+  background: rgba(56, 189, 248, 0.32);
+}
+</style>

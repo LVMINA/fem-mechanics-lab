@@ -8,8 +8,12 @@ export {
   getAxialForceColor,
   getMomentColor,
   getMomentColorAlpha,
+  computeMemberDeltaEta,
+  getDeltaEtaColor,
   getMemberDisplayColor,
   getGradientCss,
+  type DeltaEtaResult,
+  type DeltaEtaStatus,
 } from './colormaps.ts';
 export { ViewportController, snapCoord } from './viewport.ts';
 export {
