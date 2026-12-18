@@ -667,6 +667,59 @@ export function createBridgeCantileverBlueprint() {
 }
 
 /**
+ * Bridge Preset 10: Pure Self-Weight Catenary Form-Finding Chain (default 1x true scale, 0 kN external load!).
+ * Showcases directional static damping (<1s exact catenary convergence) & Generalized-alpha dynamic swinging!
+ */
+export function createBridgeCatenaryBlueprint() {
+  const nodes = [
+    { id: 'N1', x: 0, y: 2.5, support: 'pin', jointType: 'hinge' },
+    { id: 'N2', x: 1.5, y: 2.5, support: 'none', jointType: 'hinge' },
+    { id: 'N3', x: 3.0, y: 2.5, support: 'none', jointType: 'hinge' },
+    { id: 'N4', x: 4.5, y: 2.5, support: 'none', jointType: 'hinge' },
+    { id: 'N5', x: 6.0, y: 2.5, support: 'none', jointType: 'hinge' },
+    { id: 'N6', x: 7.5, y: 2.5, support: 'none', jointType: 'hinge' },
+    { id: 'N7', x: 9.0, y: 2.5, support: 'none', jointType: 'hinge' },
+    { id: 'N8', x: 10.5, y: 2.5, support: 'none', jointType: 'hinge' },
+    { id: 'N9', x: 12.0, y: 2.5, support: 'pin', jointType: 'hinge' },
+  ];
+
+  const members = [];
+  for (let i = 1; i <= 8; i++) {
+    members.push({
+      id: `M${i}`,
+      n1: `N${i}`,
+      n2: `N${i + 1}`,
+      materialId: 'cable-steel',
+      sizeMm: 42,
+      isDeck: false,
+      slackPct: 8, // 8% geometric slack so it naturally forms a deep textbook catenary under gravity!
+      prestressPct: 0,
+    });
+  }
+
+  return {
+    experimentType: 'bridge',
+    presetId: 'bridge-catenary',
+    name: '纯自重悬索找形链 (1×真实比例 · 8%余长)',
+    defaultDeformScale: 1,
+    gridStep: 0.5,
+    nodes,
+    members,
+    config: {
+      loadForceKn: 0, // Zero external live load — pure self-weight gravity form-finding!
+      loadX: 6.0,
+      movingLoad: false,
+      movingSpeed: 2.0,
+      includeSelfWeight: true,
+      solverMode: 'dynamic',
+      failureMode: 'elastic',
+      spanStart: 0,
+      spanEnd: 12,
+    },
+  };
+}
+
+/**
  * Press Preset 1: Multi-Path Redundant Core-and-Frame Specimen.
  * Engineered specifically so players clearly witness:
  *   1. Gradual loading from zero stress
@@ -796,6 +849,7 @@ export const PRESET_REGISTRY = {
     { id: 'bridge-arch', name: '系杆拱桥 (刚性拱肋+柔性吊索)', factory: createBridgeArchBlueprint },
     { id: 'bridge-lenticular', name: '鱼腹式透镜桁架桥 (上拱下索)', factory: createBridgeLenticularBlueprint },
     { id: 'bridge-cantilever', name: '双墩悬臂桁架桥 (福斯桥构型)', factory: createBridgeCantileverBlueprint },
+    { id: 'bridge-catenary', name: '纯自重悬索找形链 (默认1× · 动力找形)', factory: createBridgeCatenaryBlueprint },
   ],
   press: [
     { id: 'press-dual-frame', name: '多路径复合框架试件 (推荐默认)', factory: createPressDualPathBlueprint },

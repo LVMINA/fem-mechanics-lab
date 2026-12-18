@@ -34,6 +34,8 @@ class MechanicsLabApp {
     this.blueprint = getDefaultPreset('bridge');
     this.simPhase = 'editing'; // 'editing' | 'running' | 'paused'
     this.timeScale = 1.0;
+    this.fixedDt = 1 / 60; // Strict fixed physical timestep (decoupled from playback speed!)
+    this._simAccum = 0;
 
     // Visualization settings
     this.viewMode = 'utilization'; // 'utilization' | 'axial'
@@ -60,6 +62,8 @@ class MechanicsLabApp {
       materialId: 'steel',
       sizeMm: 85,
       isDeck: false,
+      slackPct: 0,
+      prestressPct: 0,
     };
 
     // Baseline snapshot for Run A vs Run B comparison
@@ -355,6 +359,16 @@ class MechanicsLabApp {
       this._applyMemberPropertyChange({ isDeck: e.target.checked });
     });
 
+    document.getElementById('rng-cable-slack').addEventListener('input', (e) => {
+      const val = Number(e.target.value);
+      this._applyMemberPropertyChange({ slackPct: val, prestressPct: val > 0 ? 0 : undefined });
+    });
+
+    document.getElementById('rng-cable-prestress').addEventListener('input', (e) => {
+      const val = Number(e.target.value);
+      this._applyMemberPropertyChange({ prestressPct: val, slackPct: val > 0 ? 0 : undefined });
+    });
+
     // Bridge Controls
     document.getElementById('rng-bridge-force').addEventListener('input', (e) => {
       const val = Number(e.target.value);
@@ -457,7 +471,22 @@ class MechanicsLabApp {
       this._refreshInspector();
     });
 
-    // Failure Mode 3-way switch (fracture / plastic / elastic)
+    // Global Solver Mode 2-way switch (static / dynamic)
+    document.getElementById('solver-mode-group').addEventListener('click', (e) => {
+      const btn = e.target.closest('.seg-btn');
+      if (!btn) return;
+      const mode = btn.dataset.solver;
+      this.blueprint.config.solverMode = mode;
+      this.backend.updateRuntimeConfig({ solverMode: mode });
+      this._syncSolverModeButtons();
+      this._showToast(
+        mode === 'dynamic'
+          ? '已切换至全图瞬态动力模式（真实质量惯性 · 重力摆动与回弹）'
+          : '已切换至静力平衡模式（方向性阻尼 · 无惯性过冲精准收敛）'
+      );
+    });
+
+    // Failure Mode 3-way switch (elastic / plastic / fracture)
     document.getElementById('failure-mode-group').addEventListener('click', (e) => {
       const btn = e.target.closest('.seg-btn');
       if (!btn) return;
@@ -478,6 +507,12 @@ class MechanicsLabApp {
       if (!btn) return;
       this.deformScale = Number(btn.dataset.scale);
       this._syncDeformScaleButtons();
+    });
+
+    document.getElementById('btn-cable-1x-hint').addEventListener('click', () => {
+      this.deformScale = 1;
+      this._syncDeformScaleButtons();
+      this._showToast('已切换至 1× 真实比例，展示柔索真实几何弧长');
     });
 
     document.getElementById('chk-auto-1x').addEventListener('change', (e) => {
@@ -642,10 +677,16 @@ class MechanicsLabApp {
   _loadBlueprint(bp, resetHistory) {
     this.blueprint = deepClone(bp);
     this.simPhase = 'editing';
+    this._simAccum = 0;
     this.selectedItem = null;
     this.selectedMemberIds.clear();
     this.hoveredItem = null;
     if (resetHistory) this.history.clear();
+
+    // Respect preset's recommended initial magnification (e.g. 1x for pure catenary form-finding!)
+    if (this.blueprint.defaultDeformScale !== undefined) {
+      this.deformScale = this.blueprint.defaultDeformScale;
+    }
 
     this._reinitBackendFromBlueprint();
     this.renderer.fitBlueprint(this.blueprint);
@@ -681,6 +722,10 @@ class MechanicsLabApp {
   }
 
   _applyMemberPropertyChange(patch) {
+    const cleanPatch = {};
+    for (const [k, v] of Object.entries(patch)) {
+      if (v !== undefined) cleanPatch[k] = v;
+    }
     if (this.selectedMemberIds.size > 0) {
       if (this.simPhase !== 'editing') {
         this._resetToBlueprint({ autoSaveSnapshot: false });
@@ -689,7 +734,7 @@ class MechanicsLabApp {
       this.history.push(deepClone(this.blueprint));
       for (const m of this.blueprint.members) {
         if (!this.selectedMemberIds.has(m.id)) continue;
-        const localPatch = { ...patch };
+        const localPatch = { ...cleanPatch };
         if (localPatch.materialId) {
           const nextMat = getMaterial(localPatch.materialId);
           const prevMat = getMaterial(m.materialId);
@@ -701,8 +746,8 @@ class MechanicsLabApp {
       }
       this._reinitBackendFromBlueprint();
     } else {
-      if (patch.materialId) {
-        const nextMat = getMaterial(patch.materialId);
+      if (cleanPatch.materialId) {
+        const nextMat = getMaterial(cleanPatch.materialId);
         const prevMat = getMaterial(this.newMemberDefaults.materialId);
         if (nextMat.tensionOnly && !prevMat.tensionOnly && this.newMemberDefaults.sizeMm > 60) {
           this.newMemberDefaults.sizeMm = 36;
@@ -710,7 +755,7 @@ class MechanicsLabApp {
           this.newMemberDefaults.sizeMm = 85;
         }
       }
-      Object.assign(this.newMemberDefaults, patch);
+      Object.assign(this.newMemberDefaults, cleanPatch);
     }
     this._syncMemberPropPanel();
     this._refreshInspector();
@@ -796,8 +841,8 @@ class MechanicsLabApp {
   _singleStep() {
     if (this.blueprint.nodes.length < 2 || this.blueprint.members.length < 1) return;
     this.simPhase = 'paused';
-    const dt = (1 / 60) * Math.max(0.25, this.timeScale);
-    this.backend.step(dt);
+    // Always advance by exact fixed physical timestep (decoupled from playback speed!)
+    this.backend.step(this.fixedDt);
     this._syncTransportUi();
     this._refreshDynamicPanels();
   }
@@ -812,6 +857,7 @@ class MechanicsLabApp {
     }
 
     this.simPhase = 'editing';
+    this._simAccum = 0;
     this.autoScaledThisRun = false;
     this.blueprint.config.manualStrokeMm = null;
     this._reinitBackendFromBlueprint();
@@ -844,6 +890,7 @@ class MechanicsLabApp {
     this._syncToolButtons();
     this._syncMemberPropPanel();
     this._syncExperimentControls();
+    this._syncSolverModeButtons();
     this._syncFailureModeButtons();
     this._syncDeformScaleButtons();
     this._syncTransportUi();
@@ -851,6 +898,13 @@ class MechanicsLabApp {
     this._refreshDynamicPanels();
     document.getElementById('btn-undo').disabled = !this.history.canUndo();
     document.getElementById('btn-redo').disabled = !this.history.canRedo();
+  }
+
+  _syncSolverModeButtons() {
+    const mode = this.blueprint.config.solverMode || 'static';
+    document.querySelectorAll('#solver-mode-group .seg-btn').forEach((b) =>
+      b.classList.toggle('active', b.dataset.solver === mode)
+    );
   }
 
   _syncFailureModeButtons() {
@@ -899,6 +953,7 @@ class MechanicsLabApp {
     const oldMixedOpt = selMat.querySelector('option[value="__mixed__"]');
     if (oldMixedOpt) oldMixedOpt.remove();
 
+    const cableBox = document.getElementById('cable-params-box');
     const selectedMembers =
       this.selectedMemberIds.size > 0
         ? this.blueprint.members.filter((m) => this.selectedMemberIds.has(m.id))
@@ -917,6 +972,16 @@ class MechanicsLabApp {
       const matSet = new Set(selectedMembers.map((m) => m.materialId || 'steel'));
       const isMixedMat = matSet.size > 1;
       const deckSet = new Set(selectedMembers.map((m) => Boolean(m.isDeck)));
+      const allCables = selectedMembers.every((m) => getMaterial(m.materialId).tensionOnly);
+      cableBox.classList.toggle('hidden', !allCables);
+      if (allCables) {
+        const s0 = selectedMembers[0].slackPct || 0;
+        const p0 = selectedMembers[0].prestressPct || 0;
+        document.getElementById('rng-cable-slack').value = s0;
+        document.getElementById('lbl-cable-slack').textContent = `${s0}%`;
+        document.getElementById('rng-cable-prestress').value = p0;
+        document.getElementById('lbl-cable-prestress').textContent = `${p0}% Ty`;
+      }
 
       if (isMixedMat) {
         const opt = document.createElement('option');
@@ -963,6 +1028,16 @@ class MechanicsLabApp {
 
     const mat = getMaterial(target.materialId);
     const sec = computeSectionProps(target.sizeMm, mat.tensionOnly, Boolean(target.isDeck));
+    cableBox.classList.toggle('hidden', !mat.tensionOnly);
+    if (mat.tensionOnly) {
+      const slack = Number(target.slackPct) || 0;
+      const pre = Number(target.prestressPct) || 0;
+      const t0Kn = ((pre / 100) * mat.yieldTension * sec.area) / 1000;
+      document.getElementById('rng-cable-slack').value = slack;
+      document.getElementById('lbl-cable-slack').textContent = `${slack}%`;
+      document.getElementById('rng-cable-prestress').value = pre;
+      document.getElementById('lbl-cable-prestress').textContent = `${pre}% (${t0Kn.toFixed(0)} kN)`;
+    }
     document.getElementById('material-desc').textContent = mat.description;
     document.getElementById('lbl-size-name').textContent = mat.tensionOnly
       ? '圆形拉索直径 d'
@@ -1110,6 +1185,12 @@ class MechanicsLabApp {
       this._updateColorbarLegend();
     }
 
+    // Gentle 1x magnification hint when scene contains large-sag slack flexible cables
+    const hintBtn = document.getElementById('btn-cable-1x-hint');
+    if (hintBtn) {
+      hintBtn.classList.toggle('hidden', !(st.hasLargeSagCable && this.deformScale > 1));
+    }
+
     // Update live moving-load slider or press chart
     if (this.experimentType === 'bridge' && st.bridgeState?.moving) {
       this._syncExperimentControls();
@@ -1214,12 +1295,20 @@ class MechanicsLabApp {
     this._lastRafTs = ts;
 
     if (this.simPhase === 'running') {
-      const simDt = rawDt * this.timeScale;
-      const st = this.backend.step(simDt);
+      // Strict Fixed-Timestep Accumulator: playback speed (0.1x ~ 1x) ONLY changes playback rate,
+      // NEVER changes the solver's internal physical dt (1/60s) or peak/valley computed results!
+      this._simAccum += rawDt * this.timeScale;
+      let stepsRun = 0;
+      let st = this.backend.getFrameState();
+      while (this._simAccum >= this.fixedDt && stepsRun < 4) {
+        st = this.backend.step(this.fixedDt);
+        this._simAccum -= this.fixedDt;
+        stepsRun++;
+      }
+      if (this._simAccum > this.fixedDt * 4) this._simAccum = 0;
 
-      // Smart large-deformation / fracture protection: switch to 1x true scale automatically
-      // so collapsed structures never get magnified 15x into distorted shapes
       if (
+        stepsRun > 0 &&
         this.autoTrueScaleOnFracture &&
         !this.autoScaledThisRun &&
         this.deformScale > 1 &&
@@ -1231,9 +1320,11 @@ class MechanicsLabApp {
         this._showToast('检测到断裂或真实大变形，已自动切回 1× 真实几何比例');
       }
 
-      this._uiTickCounter++;
-      if (this._uiTickCounter % 4 === 0) {
-        this._refreshDynamicPanels();
+      if (stepsRun > 0) {
+        this._uiTickCounter++;
+        if (this._uiTickCounter % 3 === 0) {
+          this._refreshDynamicPanels();
+        }
       }
     }
 

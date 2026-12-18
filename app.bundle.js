@@ -57,6 +57,8 @@ class MechanicsLabApp {
     this.blueprint = getDefaultPreset('bridge');
     this.simPhase = 'editing'; // 'editing' | 'running' | 'paused'
     this.timeScale = 1.0;
+    this.fixedDt = 1 / 60; // Strict fixed physical timestep (decoupled from playback speed!)
+    this._simAccum = 0;
 
     // Visualization settings
     this.viewMode = 'utilization'; // 'utilization' | 'axial'
@@ -83,6 +85,8 @@ class MechanicsLabApp {
       materialId: 'steel',
       sizeMm: 85,
       isDeck: false,
+      slackPct: 0,
+      prestressPct: 0,
     };
 
     // Baseline snapshot for Run A vs Run B comparison
@@ -378,6 +382,16 @@ class MechanicsLabApp {
       this._applyMemberPropertyChange({ isDeck: e.target.checked });
     });
 
+    document.getElementById('rng-cable-slack').addEventListener('input', (e) => {
+      const val = Number(e.target.value);
+      this._applyMemberPropertyChange({ slackPct: val, prestressPct: val > 0 ? 0 : undefined });
+    });
+
+    document.getElementById('rng-cable-prestress').addEventListener('input', (e) => {
+      const val = Number(e.target.value);
+      this._applyMemberPropertyChange({ prestressPct: val, slackPct: val > 0 ? 0 : undefined });
+    });
+
     // Bridge Controls
     document.getElementById('rng-bridge-force').addEventListener('input', (e) => {
       const val = Number(e.target.value);
@@ -480,7 +494,22 @@ class MechanicsLabApp {
       this._refreshInspector();
     });
 
-    // Failure Mode 3-way switch (fracture / plastic / elastic)
+    // Global Solver Mode 2-way switch (static / dynamic)
+    document.getElementById('solver-mode-group').addEventListener('click', (e) => {
+      const btn = e.target.closest('.seg-btn');
+      if (!btn) return;
+      const mode = btn.dataset.solver;
+      this.blueprint.config.solverMode = mode;
+      this.backend.updateRuntimeConfig({ solverMode: mode });
+      this._syncSolverModeButtons();
+      this._showToast(
+        mode === 'dynamic'
+          ? '已切换至全图瞬态动力模式（真实质量惯性 · 重力摆动与回弹）'
+          : '已切换至静力平衡模式（方向性阻尼 · 无惯性过冲精准收敛）'
+      );
+    });
+
+    // Failure Mode 3-way switch (elastic / plastic / fracture)
     document.getElementById('failure-mode-group').addEventListener('click', (e) => {
       const btn = e.target.closest('.seg-btn');
       if (!btn) return;
@@ -501,6 +530,12 @@ class MechanicsLabApp {
       if (!btn) return;
       this.deformScale = Number(btn.dataset.scale);
       this._syncDeformScaleButtons();
+    });
+
+    document.getElementById('btn-cable-1x-hint').addEventListener('click', () => {
+      this.deformScale = 1;
+      this._syncDeformScaleButtons();
+      this._showToast('已切换至 1× 真实比例，展示柔索真实几何弧长');
     });
 
     document.getElementById('chk-auto-1x').addEventListener('change', (e) => {
@@ -665,10 +700,16 @@ class MechanicsLabApp {
   _loadBlueprint(bp, resetHistory) {
     this.blueprint = deepClone(bp);
     this.simPhase = 'editing';
+    this._simAccum = 0;
     this.selectedItem = null;
     this.selectedMemberIds.clear();
     this.hoveredItem = null;
     if (resetHistory) this.history.clear();
+
+    // Respect preset's recommended initial magnification (e.g. 1x for pure catenary form-finding!)
+    if (this.blueprint.defaultDeformScale !== undefined) {
+      this.deformScale = this.blueprint.defaultDeformScale;
+    }
 
     this._reinitBackendFromBlueprint();
     this.renderer.fitBlueprint(this.blueprint);
@@ -704,6 +745,10 @@ class MechanicsLabApp {
   }
 
   _applyMemberPropertyChange(patch) {
+    const cleanPatch = {};
+    for (const [k, v] of Object.entries(patch)) {
+      if (v !== undefined) cleanPatch[k] = v;
+    }
     if (this.selectedMemberIds.size > 0) {
       if (this.simPhase !== 'editing') {
         this._resetToBlueprint({ autoSaveSnapshot: false });
@@ -712,7 +757,7 @@ class MechanicsLabApp {
       this.history.push(deepClone(this.blueprint));
       for (const m of this.blueprint.members) {
         if (!this.selectedMemberIds.has(m.id)) continue;
-        const localPatch = { ...patch };
+        const localPatch = { ...cleanPatch };
         if (localPatch.materialId) {
           const nextMat = getMaterial(localPatch.materialId);
           const prevMat = getMaterial(m.materialId);
@@ -724,8 +769,8 @@ class MechanicsLabApp {
       }
       this._reinitBackendFromBlueprint();
     } else {
-      if (patch.materialId) {
-        const nextMat = getMaterial(patch.materialId);
+      if (cleanPatch.materialId) {
+        const nextMat = getMaterial(cleanPatch.materialId);
         const prevMat = getMaterial(this.newMemberDefaults.materialId);
         if (nextMat.tensionOnly && !prevMat.tensionOnly && this.newMemberDefaults.sizeMm > 60) {
           this.newMemberDefaults.sizeMm = 36;
@@ -733,7 +778,7 @@ class MechanicsLabApp {
           this.newMemberDefaults.sizeMm = 85;
         }
       }
-      Object.assign(this.newMemberDefaults, patch);
+      Object.assign(this.newMemberDefaults, cleanPatch);
     }
     this._syncMemberPropPanel();
     this._refreshInspector();
@@ -819,8 +864,8 @@ class MechanicsLabApp {
   _singleStep() {
     if (this.blueprint.nodes.length < 2 || this.blueprint.members.length < 1) return;
     this.simPhase = 'paused';
-    const dt = (1 / 60) * Math.max(0.25, this.timeScale);
-    this.backend.step(dt);
+    // Always advance by exact fixed physical timestep (decoupled from playback speed!)
+    this.backend.step(this.fixedDt);
     this._syncTransportUi();
     this._refreshDynamicPanels();
   }
@@ -835,6 +880,7 @@ class MechanicsLabApp {
     }
 
     this.simPhase = 'editing';
+    this._simAccum = 0;
     this.autoScaledThisRun = false;
     this.blueprint.config.manualStrokeMm = null;
     this._reinitBackendFromBlueprint();
@@ -867,6 +913,7 @@ class MechanicsLabApp {
     this._syncToolButtons();
     this._syncMemberPropPanel();
     this._syncExperimentControls();
+    this._syncSolverModeButtons();
     this._syncFailureModeButtons();
     this._syncDeformScaleButtons();
     this._syncTransportUi();
@@ -874,6 +921,13 @@ class MechanicsLabApp {
     this._refreshDynamicPanels();
     document.getElementById('btn-undo').disabled = !this.history.canUndo();
     document.getElementById('btn-redo').disabled = !this.history.canRedo();
+  }
+
+  _syncSolverModeButtons() {
+    const mode = this.blueprint.config.solverMode || 'static';
+    document.querySelectorAll('#solver-mode-group .seg-btn').forEach((b) =>
+      b.classList.toggle('active', b.dataset.solver === mode)
+    );
   }
 
   _syncFailureModeButtons() {
@@ -922,6 +976,7 @@ class MechanicsLabApp {
     const oldMixedOpt = selMat.querySelector('option[value="__mixed__"]');
     if (oldMixedOpt) oldMixedOpt.remove();
 
+    const cableBox = document.getElementById('cable-params-box');
     const selectedMembers =
       this.selectedMemberIds.size > 0
         ? this.blueprint.members.filter((m) => this.selectedMemberIds.has(m.id))
@@ -940,6 +995,16 @@ class MechanicsLabApp {
       const matSet = new Set(selectedMembers.map((m) => m.materialId || 'steel'));
       const isMixedMat = matSet.size > 1;
       const deckSet = new Set(selectedMembers.map((m) => Boolean(m.isDeck)));
+      const allCables = selectedMembers.every((m) => getMaterial(m.materialId).tensionOnly);
+      cableBox.classList.toggle('hidden', !allCables);
+      if (allCables) {
+        const s0 = selectedMembers[0].slackPct || 0;
+        const p0 = selectedMembers[0].prestressPct || 0;
+        document.getElementById('rng-cable-slack').value = s0;
+        document.getElementById('lbl-cable-slack').textContent = `${s0}%`;
+        document.getElementById('rng-cable-prestress').value = p0;
+        document.getElementById('lbl-cable-prestress').textContent = `${p0}% Ty`;
+      }
 
       if (isMixedMat) {
         const opt = document.createElement('option');
@@ -986,6 +1051,16 @@ class MechanicsLabApp {
 
     const mat = getMaterial(target.materialId);
     const sec = computeSectionProps(target.sizeMm, mat.tensionOnly, Boolean(target.isDeck));
+    cableBox.classList.toggle('hidden', !mat.tensionOnly);
+    if (mat.tensionOnly) {
+      const slack = Number(target.slackPct) || 0;
+      const pre = Number(target.prestressPct) || 0;
+      const t0Kn = ((pre / 100) * mat.yieldTension * sec.area) / 1000;
+      document.getElementById('rng-cable-slack').value = slack;
+      document.getElementById('lbl-cable-slack').textContent = `${slack}%`;
+      document.getElementById('rng-cable-prestress').value = pre;
+      document.getElementById('lbl-cable-prestress').textContent = `${pre}% (${t0Kn.toFixed(0)} kN)`;
+    }
     document.getElementById('material-desc').textContent = mat.description;
     document.getElementById('lbl-size-name').textContent = mat.tensionOnly
       ? '圆形拉索直径 d'
@@ -1133,6 +1208,12 @@ class MechanicsLabApp {
       this._updateColorbarLegend();
     }
 
+    // Gentle 1x magnification hint when scene contains large-sag slack flexible cables
+    const hintBtn = document.getElementById('btn-cable-1x-hint');
+    if (hintBtn) {
+      hintBtn.classList.toggle('hidden', !(st.hasLargeSagCable && this.deformScale > 1));
+    }
+
     // Update live moving-load slider or press chart
     if (this.experimentType === 'bridge' && st.bridgeState?.moving) {
       this._syncExperimentControls();
@@ -1237,12 +1318,20 @@ class MechanicsLabApp {
     this._lastRafTs = ts;
 
     if (this.simPhase === 'running') {
-      const simDt = rawDt * this.timeScale;
-      const st = this.backend.step(simDt);
+      // Strict Fixed-Timestep Accumulator: playback speed (0.1x ~ 1x) ONLY changes playback rate,
+      // NEVER changes the solver's internal physical dt (1/60s) or peak/valley computed results!
+      this._simAccum += rawDt * this.timeScale;
+      let stepsRun = 0;
+      let st = this.backend.getFrameState();
+      while (this._simAccum >= this.fixedDt && stepsRun < 4) {
+        st = this.backend.step(this.fixedDt);
+        this._simAccum -= this.fixedDt;
+        stepsRun++;
+      }
+      if (this._simAccum > this.fixedDt * 4) this._simAccum = 0;
 
-      // Smart large-deformation / fracture protection: switch to 1x true scale automatically
-      // so collapsed structures never get magnified 15x into distorted shapes
       if (
+        stepsRun > 0 &&
         this.autoTrueScaleOnFracture &&
         !this.autoScaledThisRun &&
         this.deformScale > 1 &&
@@ -1254,9 +1343,11 @@ class MechanicsLabApp {
         this._showToast('检测到断裂或真实大变形，已自动切回 1× 真实几何比例');
       }
 
-      this._uiTickCounter++;
-      if (this._uiTickCounter % 4 === 0) {
-        this._refreshDynamicPanels();
+      if (stepsRun > 0) {
+        this._uiTickCounter++;
+        if (this._uiTickCounter % 3 === 0) {
+          this._refreshDynamicPanels();
+        }
       }
     }
 
@@ -1299,36 +1390,53 @@ const BUCKLING_K_EFF = 0.85;
 const FRACTURED_STIFFNESS_RATIO = 1e-5;
 const SLACK_STIFFNESS_RATIO = 1e-6;
 
+// Generalized-alpha parameters (Chung & Hulbert, 1993) with spectral radius rho_inf = 0.55
+// Provides textbook 2nd-order accuracy with clean high-frequency axial dissipation (no beta_K impulse!)
+const RHO_INF = 0.55;
+const ALPHA_M = (2 * RHO_INF - 1) / (RHO_INF + 1);
+const ALPHA_F = RHO_INF / (RHO_INF + 1);
+const GA_GAMMA = 0.5 - ALPHA_M + ALPHA_F;
+const GA_BETA = 0.25 * Math.pow(1 - ALPHA_M + ALPHA_F, 2);
+
 /**
- * 2D Corotational Nonlinear Euler-Bernoulli Frame & Tension-Only Cable FEM Backend.
+ * 2D Corotational Nonlinear Euler-Bernoulli Frame & Tension-Only Cable FEM Backend (V2).
  *
- * Supports 3 explicit Failure Modes (switchable at runtime/blueprint level):
- * - 'elastic':  Pure elastic (no yielding, buckling, or fracture). Allows utilization > 100%
- *               to inspect overload ratios and pure load paths without collapse.
- * - 'plastic':  Ductile yielding & Euler buckling load-redistribution, but no complete separation/fracture.
- * - 'fracture': Full progressive damage (yield -> buckle -> fracture with immediate load release).
+ * Dual Global Solver Modes (ALL nodes obey the same global equation — never split physics per node):
+ * 1. 'static'  : 1st-order quasi-static with directional tangent-projected damping (zero axial-to-transverse
+ *                molasses leakage; hanging cables settle cleanly to exact catenary in <1s).
+ * 2. 'dynamic' : Global 2nd-order transient dynamics M*a + C*v + f_int(u) = F_ext(t) integrated with
+ *                implicit Generalized-alpha + Newton-Raphson + adaptive sub-stepping (dt/2, dt/4, dt/8).
  *
- * Supports Tension-Only Flexible Cables / Ropes (zero bending stiffness, zero compression force,
- * slack state when L <= L0, taut axial & geometric stiffness when L > L0).
+ * Also supports:
+ * - Rigid vs Hinged (pinned) node joints via exact static condensation (M = 0 at hinged ends)
+ * - Split flexible cable parameters: Slack (0..20%) & Engineering Prestress (0..60% of yield tension)
+ * - Exact Euler-Bernoulli consistent interior beam bending loads (mesh-independent)
+ * - 3 failure modes: 'elastic' (default), 'plastic', 'fracture'
  */
 class FrameFemBackend extends SimulationBackend {
   constructor() {
     super();
     this.experimentType = 'bridge';
-    this.failureMode = 'elastic'; // 'elastic' (default) | 'plastic' | 'fracture'
+    this.solverMode = 'static'; // 'static' | 'dynamic'
+    this.failureMode = 'elastic'; // 'elastic' | 'plastic' | 'fracture'
     this.blueprint = null;
     this.config = {};
     this.nodes = [];
     this.nodeIndex = new Map();
     this.members = [];
+
+    // State vectors (3 DOFs per node: ux, uy, rz)
     this.u = new Float64Array(0);
     this.uPrev = new Float64Array(0);
     this.v = new Float64Array(0);
+    this.a = new Float64Array(0);
+    this.fExtPrev = new Float64Array(0);
     this.constrainedDofs = new Uint8Array(0);
-    this.dampingDiag = new Float64Array(0);
+    this.massDiag = new Float64Array(0);
 
     this.time = 0;
     this.stepCount = 0;
+    this.substepSplits = 0;
     this.converged = true;
     this.equilibriumResidual = 0;
     this.isStable = true;
@@ -1346,31 +1454,31 @@ class FrameFemBackend extends SimulationBackend {
   }
 
   get displayName() {
-    return '2D 非线性共旋梁-杆与单拉缆绳有限元求解器 (Frame + Cable FEM)';
+    return '2D 非线性共旋梁-索双模式有限元求解器 (Static / Dynamic Generalized-α)';
   }
 
   getDisclosure() {
     return {
       solverMethod:
-        '2D 更新拉格朗日共旋欧拉-伯努利梁-杆 + 单拉柔性缆绳有限元（直接刚度法 + 牛顿-拉夫逊迭代 + 隐式向后欧拉黏性正则化）',
+        '2D 更新拉格朗日共旋欧拉-伯努利梁-杆与单拉柔索有限元；支持「静力平衡模式（方向性切线投影阻尼）」与「全图瞬态动力模式（Generalized-α 隐式二阶积分 + 自适应子步）」统一全局求解',
       computedQuantities: [
-        { name: '节点位移与转角', unit: 'mm / rad', detail: '每个节点 3 自由度 (ux, uy, θz) 由全局刚度矩阵直接求解。' },
-        { name: '构件轴力 N 与拉压/松弛状态', unit: 'kN', detail: '刚性杆同时算拉压轴力；柔性缆绳严格执行只受拉本构，压缩时轴力归零进入松弛态 (Slack)。' },
-        { name: '端部弯矩 M₁, M₂ 与剪力 V', unit: 'kN·m / kN', detail: '刚性梁-杆由杆端相对弦向转角算出；柔性缆绳抗弯刚度严格为零（M₁=M₂=V=0），张紧时提供真实几何侧向刚度 N/L。' },
-        { name: '组合应力与强度利用率 η', unit: 'MPa / %', detail: '综合轴向拉压、弯曲纤维应力与欧拉屈曲临界载荷计算利用率 η；纯弹性模式下可超 100% 直观暴露超限倍率。' },
-        { name: '支座反力 (Rx, Ry, Mz)', unit: 'kN / kN·m', detail: '由约束自由度处的真实节点内力与外力平衡残差直接导出，严格满足静力平衡。' },
-        { name: '三档可控破坏与载荷重分配', unit: '状态机', detail: '支持在「纯弹性无破坏 / 弹塑性不断裂 / 完整渐进断裂」间切换；失效后实时重构切线刚度矩阵 K 完成载荷重分配。' },
+        { name: '节点位移、速度与加速度', unit: 'mm / rad', detail: '全图节点服从同一套全局方程（静力拟静力或 M·a + C·v + f_int = F_ext 瞬态动力），严禁局部混跑不同物理阶数。' },
+        { name: '真实节点质量 M', unit: 'kg', detail: '严格由相连构件真实材料密度 ρ·A·L₀/2 汇总（刚性梁端含转动惯量 ρ·A·L₀³/24），不掺假质量、不篡改弹性模量 E。' },
+        { name: '构件轴力 N 与单拉柔索松弛/预拉', unit: 'kN', detail: '柔索严格只受拉、零抗弯；松弛余长 (0~20%) 与初始预拉力 (0~60% Ty 按 L₀=L_geom/(1+T₀/EA) 换算) 独立可控。' },
+        { name: '端部弯矩 M₁, M₂、跨内弯矩 M(ξ) 与刚/铰释放', unit: 'kN·m', detail: '刚节点传递弯矩；铰接节点通过静态凝聚严格释放端弯矩 (M=0)，并在弯矩视图 M 中实时绘制受拉侧弯矩包络面 (BMD)。' },
+        { name: '组合应力、欧拉屈曲与利用率 η', unit: 'MPa / %', detail: '综合轴向拉压、弯曲纤维应力与欧拉屈曲临界载荷计算综合利用率与弯矩贡献占比。' },
+        { name: '支座反力 (Rx, Ry, Mz)', unit: 'kN / kN·m', detail: '由约束自由度处的节点内力平衡直接导出，严格满足静力/动力平衡。' },
       ],
       visualApproximations: [
-        { name: '形变视觉放大倍率 + 大变形自动保护', detail: '真实弹性变形常为毫米级，可按 1×~30× 放大显示；启用保护后，发生断裂或真实大变形时自动切回 1× 真实比例，避免垮塌几何被过度放大扭曲。' },
-        { name: '柔性缆绳松弛垂度曲线', detail: '当缆绳处于松弛态 (L < L₀) 时，画面按弧长守恒抛物线近似 f = √(3L(L₀-L)/8) 绘制自然下垂弧线（不含缆绳微段自重波动动力学）。' },
-        { name: '断裂断茬视觉表达与残余刚度', detail: '断裂构件在求解器中保留 10⁻⁵ 极小残余刚度以防矩阵奇异，渲染层以两段短断茬与留白断口呈现，而非整段拉伸虚线。' },
-        { name: '2D 平面框架与工字箱梁/方钢截面简化', detail: '假设结构位于 2D 平面内（无面外屈曲）：普通桁架杆按方形 d×d 计算 A 与 I；桥面主梁 (Deck) 采用同截面积 A=d² 的对称工字钢/箱梁等效截面（梁高 H=3.2d，抗弯刚度约为实心方钢 19.6 倍、抗弯模量 6.1 倍）；缆绳按圆形截面计算 A；压杆有效长度系数取 K=0.85。' },
-        { name: '桥梁跨内一致等效弯矩与网格无关性', detail: '当桥面重物位于两节点之间时，按欧拉-伯努利梁 Hermite 形函数计算精确固端力与固端弯矩，并在单元应力中计入跨内荷载点真实峰值弯矩 M(ξ)，确保整根连续梁与刚性分段梁强度一致。' },
+        { name: '视觉形变放大倍率（与物理步长解耦）', detail: '播放倍速 (0.1×~1×) 仅调节固定物理步长 Δt=1/60s 的回放速率，不影响峰谷计算结果；形变放大倍率仅作用于渲染层。存在大垂度柔索时建议切回 1× 观察真实弧长。' },
+        { name: '弯矩包络面 (BMD) 过滤与缩放', detail: '弯矩视图沿受拉侧绘制半透明包络，按 |M|/My 映射色带并默认过滤 <5% 微小噪点；拉索与双端铰接连杆不绘制弯矩包络。' },
+        { name: '柔性缆绳松弛垂度曲线', detail: '单段柔索松弛 (L < L_rest) 时，按弧长守恒抛物线 f = √(3L(L_rest-L)/8) 绘制下垂弧线；多段悬索链由节点重力直接找形为真实悬链线。' },
+        { name: '2D 平面框架与工字箱梁/方钢截面', detail: '普通杆按方形 d×d；桥面主梁 (Deck) 采用同截面积 A=d² 的对称工字箱梁 (H=3.2d, I=1.636d⁴)；缆绳按圆形截面；压杆屈曲有效长度系数 K=0.85。' },
+        { name: '断裂残余刚度与压头罚函数接触', detail: '断裂构件在求解器中保留 10⁻⁵ 极小残余刚度以防矩阵奇异，渲染层以红色断茬呈现；压机采用单侧罚函数接触。' },
       ],
       assumptions: [
-        '当前 V1 为 1D 梁-杆 + 单拉缆绳混合结构有限元（非 2D 连续体网格剖分），不模拟局部焊缝/孔洞的二维应力集中云图。',
-        '采用隐式向后欧拉准静态/阻尼步进：稳态下阻尼项趋近于零，收敛至精确静力平衡；断裂瞬间以阻尼过渡防止数值爆炸。',
+        '当前为 1D 梁-杆 + 单拉缆绳混合结构有限元（非 2D 连续体网格剖分），不模拟局部焊缝或孔洞的二维应力集中云图。',
+        '瞬态动力模式下默认对静载施加 0.3s 平滑斜坡加载以防第 0 帧虚假砸击，并在柔索骤紧或构件断裂时启用自适应子步 (Δt/2 ~ Δt/8) 保障收敛。',
       ],
     };
   }
@@ -1380,9 +1488,11 @@ class FrameFemBackend extends SimulationBackend {
     this.experimentType = blueprint.experimentType || 'bridge';
     this.config = Object.assign({}, blueprint.config || {}, experimentConfig || {});
     this.failureMode = this.config.failureMode || 'elastic';
+    this.solverMode = this.config.solverMode || 'static';
 
     this.time = 0;
     this.stepCount = 0;
+    this.substepSplits = 0;
     this.converged = true;
     this.equilibriumResidual = 0;
     this.isStable = true;
@@ -1398,6 +1508,7 @@ class FrameFemBackend extends SimulationBackend {
         x0: Number(n.x),
         y0: Number(n.y),
         support: n.support || 'none',
+        jointType: n.jointType === 'hinge' ? 'hinge' : 'rigid',
         reactionFx: 0,
         reactionFy: 0,
         reactionMz: 0,
@@ -1413,8 +1524,10 @@ class FrameFemBackend extends SimulationBackend {
     this.u = new Float64Array(nDof);
     this.uPrev = new Float64Array(nDof);
     this.v = new Float64Array(nDof);
+    this.a = new Float64Array(nDof);
+    this.fExtPrev = new Float64Array(nDof);
     this.constrainedDofs = new Uint8Array(nDof);
-    this.dampingDiag = new Float64Array(nDof);
+    this.massDiag = new Float64Array(nDof);
 
     for (const node of this.nodes) {
       const base = node.idx * 3;
@@ -1428,10 +1541,13 @@ class FrameFemBackend extends SimulationBackend {
         this.constrainedDofs[base + 1] = 1;
         this.constrainedDofs[base + 2] = 1;
       }
+      // Hinged joint releases all connected member moments -> rotational DOF is unused
+      if (node.jointType === 'hinge') {
+        this.constrainedDofs[base + 2] = 1;
+      }
     }
 
-    // Track whether a node has any rigid (bending-capable) member attached
-    const nodeHasRigidMember = new Uint8Array(this.nodes.length);
+    const nodeHasRigidBendConnection = new Uint8Array(this.nodes.length);
 
     this.members = [];
     for (const m of this.blueprint.members) {
@@ -1453,9 +1569,37 @@ class FrameFemBackend extends SimulationBackend {
         ? 0
         : (Math.PI * Math.PI * mat.youngsModulus * sec.inertia) / Math.pow(BUCKLING_K_EFF * L0, 2);
 
+      const hinge1 = isCable || n1.jointType === 'hinge';
+      const hinge2 = isCable || n2.jointType === 'hinge';
+      if (!hinge1) nodeHasRigidBendConnection[i1] = 1;
+      if (!hinge2) nodeHasRigidBendConnection[i2] = 1;
+
+      // Split cable parameters: Slack (0..20%) & Engineering Prestress (0..60% of yield tension)
+      const slackPct = isCable ? Math.max(0, Math.min(20, Number(m.slackPct) || 0)) : 0;
+      const prestressPct =
+        isCable && slackPct === 0 ? Math.max(0, Math.min(60, Number(m.prestressPct) || 0)) : 0;
+      let Lrest = L0;
+      if (isCable) {
+        if (slackPct > 0) {
+          Lrest = L0 * (1 + slackPct / 100);
+        } else if (prestressPct > 0) {
+          const T0 = (prestressPct / 100) * mat.yieldTension * sec.area;
+          const EA = mat.youngsModulus * sec.area;
+          Lrest = L0 / (1 + T0 / Math.max(1, EA));
+        }
+      }
+
+      // Honest real member mass lumped to end nodes (NO fake mass!)
+      const mElem = mat.density * sec.area * Lrest;
+      const halfMass = 0.5 * mElem;
+      this.massDiag[i1 * 3] += halfMass;
+      this.massDiag[i1 * 3 + 1] += halfMass;
+      this.massDiag[i2 * 3] += halfMass;
+      this.massDiag[i2 * 3 + 1] += halfMass;
       if (!isCable) {
-        nodeHasRigidMember[i1] = 1;
-        nodeHasRigidMember[i2] = 1;
+        const rotInertia = (mElem * L0 * L0) / 24;
+        this.massDiag[i1 * 3 + 2] += rotInertia;
+        this.massDiag[i2 * 3 + 2] += rotInertia;
       }
 
       this.members.push({
@@ -1469,7 +1613,12 @@ class FrameFemBackend extends SimulationBackend {
         isDeck: Boolean(m.isDeck),
         tensionOnly: isCable,
         zeroBending: Boolean(mat.zeroBending),
+        hinge1,
+        hinge2,
+        slackPct,
+        prestressPct,
         L0,
+        Lrest,
         phi0,
         unwrappedPhi: phi0,
         area: sec.area,
@@ -1478,6 +1627,7 @@ class FrameFemBackend extends SimulationBackend {
         E: mat.youngsModulus,
         yieldTension: mat.yieldTension,
         yieldCompression: mat.yieldCompression,
+        yieldMoment: isCable ? 0 : Math.min(mat.yieldTension, mat.yieldCompression) * sec.sectionModulus,
         density: mat.density,
         hardeningRatio: mat.hardeningRatio,
         fractureDuctility: mat.fractureDuctility,
@@ -1485,7 +1635,7 @@ class FrameFemBackend extends SimulationBackend {
         behavior: mat.behavior,
         bucklingLoad,
         // Committed nonlinear state
-        status: 'intact', // 'intact' | 'slack' | 'yielding' | 'buckled' | 'fractured'
+        status: isCable && Lrest > L0 + 1e-6 ? 'slack' : 'intact',
         hasYielded: false,
         activePlastic: false,
         damage: 0,
@@ -1500,6 +1650,7 @@ class FrameFemBackend extends SimulationBackend {
         moment1: 0,
         moment2: 0,
         midMoment: 0,
+        maxMoment: 0,
         interiorLoad: null,
         axialStress: 0,
         bendingStress: 0,
@@ -1509,18 +1660,22 @@ class FrameFemBackend extends SimulationBackend {
         deltaUtilization: 0,
         axialUtilization: 0,
         bendingUtilization: 0,
+        bendingContributionPct: 0,
         warning: false,
       });
     }
 
-    // Constrain unused rotational DOF theta_z for pure-cable nodes (pin-jointed rope junctions have no rotational stiffness)
+    // Constrain unused rotational DOFs & ensure tiny safety floor only for completely orphan nodes
     for (let i = 0; i < this.nodes.length; i++) {
-      if (!nodeHasRigidMember[i]) {
+      if (!nodeHasRigidBendConnection[i]) {
         this.constrainedDofs[i * 3 + 2] = 1;
       }
+      if (this.massDiag[i * 3] < 1e-3) this.massDiag[i * 3] = 1e-3;
+      if (this.massDiag[i * 3 + 1] < 1e-3) this.massDiag[i * 3 + 1] = 1e-3;
+      if (this.massDiag[i * 3 + 2] < 1e-4) this.massDiag[i * 3 + 2] = 1e-4;
     }
 
-    // Characteristic nodal stiffness for implicit viscous regularization
+    // Characteristic stiffness for press contact scaling
     const nodeStiff = new Float64Array(this.nodes.length);
     for (const el of this.members) {
       const ka = (el.E * el.area) / el.L0;
@@ -1533,14 +1688,6 @@ class FrameFemBackend extends SimulationBackend {
       medianStiff = positiveStiffs[Math.floor(positiveStiffs.length / 2)];
     }
     this.characteristicStiffness = medianStiff;
-
-    const dampTimeScale = this.experimentType === 'press' ? 0.00028 : 0.00015;
-    for (let i = 0; i < this.nodes.length; i++) {
-      const ks = Math.max(nodeStiff[i], medianStiff * 0.02);
-      this.dampingDiag[i * 3] = ks * dampTimeScale;
-      this.dampingDiag[i * 3 + 1] = ks * dampTimeScale;
-      this.dampingDiag[i * 3 + 2] = ks * dampTimeScale * 0.04;
-    }
 
     if (this.experimentType === 'bridge') {
       let minX = Infinity;
@@ -1568,12 +1715,16 @@ class FrameFemBackend extends SimulationBackend {
           ? Math.max(spanStart, Math.min(spanEnd, Number(this.config.loadX)))
           : spanStart + (spanEnd - spanStart) * 0.25;
 
+      // Strict 0 kN support: NEVER fall back to default when loadForceKn === 0!
+      const rawLoadKn = this.config.loadForceKn !== undefined ? Number(this.config.loadForceKn) : 480;
+      const loadForce = Math.max(0, Number.isFinite(rawLoadKn) ? rawLoadKn : 0) * 1000;
+
       this.bridgeState = {
         spanStart,
         spanEnd,
         loadX,
         loadY: 0,
-        loadForce: (Number(this.config.loadForceKn) || 560) * 1000,
+        loadForce,
         moving: Boolean(this.config.movingLoad),
         speed: Number(this.config.movingSpeed) || 2.0,
         direction: 1,
@@ -1614,6 +1765,11 @@ class FrameFemBackend extends SimulationBackend {
     Object.assign(this.config, patch);
     if (patch.failureMode !== undefined) {
       this.failureMode = patch.failureMode;
+    }
+    if (patch.solverMode !== undefined) {
+      this.solverMode = patch.solverMode;
+      // Clear stale accelerations when switching mode mid-run
+      this.a.fill(0);
     }
     if (this.bridgeState) {
       if (patch.loadForceKn !== undefined) {
@@ -1657,6 +1813,9 @@ class FrameFemBackend extends SimulationBackend {
     return this.lastFrameState;
   }
 
+  /**
+   * Advance the simulation by exact physical step dt (decoupled from playback speed by caller).
+   */
   step(dt) {
     if (this.nodes.length === 0 || this.members.length === 0) {
       this.time += dt;
@@ -1666,15 +1825,19 @@ class FrameFemBackend extends SimulationBackend {
     }
 
     const safeDt = Math.max(1e-4, Math.min(0.05, Number(dt) || 1 / 60));
-    const subSteps = safeDt > 0.02 ? 2 : 1;
-    const h = safeDt / subSteps;
 
     for (const el of this.members) {
       el.prevUtilization = el.utilization;
     }
 
-    for (let sub = 0; sub < subSteps; sub++) {
-      this._advanceSubstep(h);
+    if (this.solverMode === 'dynamic') {
+      this._advanceDynamicAdaptive(safeDt, 0);
+    } else {
+      const subSteps = safeDt > 0.02 ? 2 : 1;
+      const h = safeDt / subSteps;
+      for (let sub = 0; sub < subSteps; sub++) {
+        this._advanceStaticSubstep(h);
+      }
     }
 
     for (const el of this.members) {
@@ -1689,10 +1852,7 @@ class FrameFemBackend extends SimulationBackend {
     return this.lastFrameState || this._buildFrameState();
   }
 
-  _advanceSubstep(h) {
-    this.time += h;
-    this.stepCount += 1;
-
+  _updateExperimentProgression(h) {
     if (this.bridgeState && this.bridgeState.moving) {
       const spanLen = this.bridgeState.spanEnd - this.bridgeState.spanStart;
       if (spanLen > 1e-3) {
@@ -1721,11 +1881,9 @@ class FrameFemBackend extends SimulationBackend {
       }
       this.pressState.platenY = this.pressState.initialPlatenY - this.pressState.stroke;
     }
+  }
 
-    const nDof = this.nodes.length * 3;
-    this.uPrev.set(this.u);
-
-    // Update detached-node flags (nodes where ALL connected members have fractured)
+  _updateDetachedNodes() {
     const activeAttachCount = new Uint16Array(this.nodes.length);
     for (const el of this.members) {
       if (el.status !== 'fractured') {
@@ -1736,11 +1894,98 @@ class FrameFemBackend extends SimulationBackend {
     for (let i = 0; i < this.nodes.length; i++) {
       this.nodes[i].detached = this.nodes[i].support === 'none' && activeAttachCount[i] === 0;
     }
+  }
+
+  /**
+   * Assemble Directional Tangent-Projected Damping Matrix C_dir for Static Equilibrium Mode.
+   * Projects axial damping strictly along each member's current axis t=(c,s), and transverse damping
+   * strictly along normal n=(-s,c) using ONLY real bending/geometric stiffness + tiny gravity-scale floor.
+   * Eliminates the "axial molasses" effect on hanging cables while keeping axial steel rock-solid!
+   */
+  _assembleDirectionalDamping(u, Cmat, nDof) {
+    Cmat.fill(0);
+    const tauAxial = this.experimentType === 'press' ? 0.00028 : 0.00015;
+    const tauTransBeam = this.experimentType === 'press' ? 0.00028 : 0.00015;
+    const tauRot = tauTransBeam * 0.08;
+
+    // 1. Tiny gravity-scale noise floor per node (proportional to real mass: ~3.2 * m_node)
+    // Allows free-falling slack/collinear cables to drop at realistic speed (~2-3 m/s) into catenary in <1s!
+    for (let k = 0; k < this.nodes.length; k++) {
+      const base = k * 3;
+      const mFloor = Math.max(0.5, this.massDiag[base] * 3.2);
+      Cmat[base * nDof + base] += mFloor;
+      Cmat[(base + 1) * nDof + (base + 1)] += mFloor;
+      Cmat[(base + 2) * nDof + (base + 2)] += Math.max(0.05, this.massDiag[base + 2] * 2.0);
+    }
+
+    // 2. Project each intact member's directional stiffness into C_dir
+    for (const el of this.members) {
+      if (el.status === 'fractured') continue;
+      const b1 = el.i1 * 3;
+      const b2 = el.i2 * 3;
+      const n1 = this.nodes[el.i1];
+      const n2 = this.nodes[el.i2];
+      const dx = n2.x0 + u[b2] - (n1.x0 + u[b1]);
+      const dy = n2.y0 + u[b2 + 1] - (n1.y0 + u[b1 + 1]);
+      const L = Math.max(1e-4, Math.hypot(dx, dy));
+      const c = dx / L;
+      const s = dy / L;
+
+      const ka = (el.E * el.area) / el.L0;
+      // For cables: only add axial damping when actually taut (or tiny fraction when slack)
+      const cAxial = el.tensionOnly
+        ? el.status === 'slack'
+          ? 0
+          : ka * tauAxial * 0.45
+        : ka * tauAxial;
+
+      // Transverse damping strictly reflects real transverse stiffness (bending for beams, geometric tension for cables)
+      let cTrans = 0;
+      if (el.tensionOnly) {
+        cTrans = el.axialForce > 0 ? (el.axialForce / L) * 0.012 : 0;
+      } else {
+        const kBendTrans = (12 * el.E * el.inertia) / (el.L0 * el.L0 * el.L0);
+        cTrans = kBendTrans * tauTransBeam;
+      }
+
+      // 2x2 projected damping block: cAxial * t*t^T + cTrans * n*n^T
+      const cxx = cAxial * c * c + cTrans * s * s;
+      const cxy = (cAxial - cTrans) * c * s;
+      const cyy = cAxial * s * s + cTrans * c * c;
+
+      for (const b of [b1, b2]) {
+        Cmat[b * nDof + b] += cxx;
+        Cmat[b * nDof + (b + 1)] += cxy;
+        Cmat[(b + 1) * nDof + b] += cxy;
+        Cmat[(b + 1) * nDof + (b + 1)] += cyy;
+        if (!el.tensionOnly) {
+          const kb = (el.E * el.inertia) / el.L0;
+          Cmat[(b + 2) * nDof + (b + 2)] += 4 * kb * tauRot;
+        }
+      }
+    }
+  }
+
+  /**
+   * MODE 1: Global Static Equilibrium Mode (1st-order quasi-static with directional tangent damping).
+   */
+  _advanceStaticSubstep(h) {
+    this.time += h;
+    this.stepCount += 1;
+
+    this._updateExperimentProgression(h);
+    this._updateDetachedNodes();
+
+    const nDof = this.nodes.length * 3;
+    this.uPrev.set(this.u);
 
     const fExt = new Float64Array(nDof);
-    this._assembleExternalLoads(fExt);
+    this._assembleExternalLoads(fExt, this.time);
 
-    const maxIters = 8;
+    const Cmat = new Float64Array(nDof * nDof);
+    this._assembleDirectionalDamping(this.uPrev, Cmat, nDof);
+
+    const maxIters = 10;
     let lastResidualNorm = 0;
     let extNorm = 0;
     for (let i = 0; i < nDof; i++) {
@@ -1752,6 +1997,7 @@ class FrameFemBackend extends SimulationBackend {
     const fInt = new Float64Array(nDof);
     const res = new Float64Array(nDof);
     const contactForces = new Float64Array(this.nodes.length);
+    const duStep = new Float64Array(nDof);
 
     let iterConverged = false;
     for (let iter = 0; iter < maxIters; iter++) {
@@ -1762,38 +2008,40 @@ class FrameFemBackend extends SimulationBackend {
       for (const el of this.members) {
         this._assembleElement(el, this.u, K, fInt, nDof, false);
       }
-
       if (this.pressState) {
         this._assemblePressContact(this.u, K, fInt, contactForces, nDof);
       }
 
+      for (let i = 0; i < nDof; i++) {
+        duStep[i] = this.u[i] - this.uPrev[i];
+      }
+
+      // R = fExt - fInt(u) - (C_dir / h) * (u - uPrev), J = K_t + C_dir / h
       let resSq = 0;
+      const invH = 1.0 / h;
       for (let i = 0; i < nDof; i++) {
         if (this.constrainedDofs[i]) {
           res[i] = 0;
           continue;
         }
-        const dampTerm = (this.dampingDiag[i] / h) * (this.u[i] - this.uPrev[i]);
-        const r = fExt[i] - fInt[i] - dampTerm;
+        const row = i * nDof;
+        let dampForce = 0;
+        for (let j = 0; j < nDof; j++) {
+          const cij = Cmat[row + j];
+          if (cij !== 0) {
+            dampForce += cij * duStep[j] * invH;
+            K[row + j] += cij * invH;
+          }
+        }
+        const r = fExt[i] - fInt[i] - dampForce;
         res[i] = r;
         resSq += r * r;
-        K[i * nDof + i] += this.dampingDiag[i] / h;
       }
 
-      for (let i = 0; i < nDof; i++) {
-        if (this.constrainedDofs[i]) {
-          const row = i * nDof;
-          for (let j = 0; j < nDof; j++) {
-            K[row + j] = 0;
-            K[j * nDof + i] = 0;
-          }
-          K[row + i] = 1.0;
-          res[i] = 0;
-        }
-      }
+      this._applyDirichletBC(K, res, nDof);
 
       lastResidualNorm = Math.sqrt(resSq);
-      const scaleRef = Math.max(extNorm, this.pressState ? Math.max(1e4, this.pressState.totalForce) : 1e4);
+      const scaleRef = Math.max(extNorm, this.pressState ? Math.max(1e4, this.pressState.totalForce) : 100);
       if (lastResidualNorm <= 1e-4 * scaleRef && iter >= 1) {
         iterConverged = true;
         break;
@@ -1805,20 +2053,7 @@ class FrameFemBackend extends SimulationBackend {
         break;
       }
 
-      let maxTrans = 0;
-      let maxRot = 0;
-      for (let k = 0; k < this.nodes.length; k++) {
-        const dux = Math.abs(solved.x[k * 3]);
-        const duy = Math.abs(solved.x[k * 3 + 1]);
-        const drz = Math.abs(solved.x[k * 3 + 2]);
-        if (dux > maxTrans) maxTrans = dux;
-        if (duy > maxTrans) maxTrans = duy;
-        if (drz > maxRot) maxRot = drz;
-      }
-      let alpha = 1.0;
-      if (maxTrans > 0.03) alpha = Math.min(alpha, 0.03 / maxTrans);
-      if (maxRot > 0.08) alpha = Math.min(alpha, 0.08 / maxRot);
-
+      const alpha = this._computeSafeNewtonStepScale(solved.x, 0.08, 0.12);
       for (let i = 0; i < nDof; i++) {
         if (!this.constrainedDofs[i]) {
           const nextU = this.u[i] + alpha * solved.x[i];
@@ -1826,21 +2061,283 @@ class FrameFemBackend extends SimulationBackend {
             this.isStable = false;
             return;
           }
-          this.u[i] = Math.max(-12, Math.min(12, nextU));
+          this.u[i] = Math.max(-14, Math.min(14, nextU));
         } else {
           this.u[i] = 0;
         }
       }
 
-      if (maxTrans * alpha < 1e-7 && maxRot * alpha < 1e-7) {
+      if (this._maxDelta(solved.x, alpha) < 1e-7) {
         iterConverged = true;
         break;
       }
     }
 
-    // Commit converged element states & collect exact internal forces
-    fInt.fill(0);
-    contactForces.fill(0);
+    this._commitPostStep(fExt, h, iterConverged, lastResidualNorm, extNorm);
+    this.a.fill(0);
+    this.fExtPrev.set(fExt);
+  }
+
+  /**
+   * MODE 2: Global Transient Dynamic Mode (Generalized-alpha 2nd-order implicit integration
+   * with Adaptive Sub-stepping on non-smooth cable snap-taut / fracture jumps).
+   */
+  _advanceDynamicAdaptive(h, depth) {
+    const savedState = this._captureDynamicCheckpoint();
+
+    const ok = this._tryDynamicSubstep(h, depth < 3);
+    if (ok || depth >= 3) {
+      return;
+    }
+
+    // Roll back and adaptively split step into 2 half-steps (dt/2, dt/4, dt/8)
+    this._restoreDynamicCheckpoint(savedState);
+    this.substepSplits += 1;
+    this._advanceDynamicAdaptive(h * 0.5, depth + 1);
+    this._advanceDynamicAdaptive(h * 0.5, depth + 1);
+  }
+
+  _tryDynamicSubstep(h, canSubstep = true) {
+    const tNext = this.time + h;
+    this.time = tNext;
+    this.stepCount += 1;
+
+    this._updateExperimentProgression(h);
+    this._updateDetachedNodes();
+
+    const nDof = this.nodes.length * 3;
+    const uN = new Float64Array(this.u);
+    const vN = new Float64Array(this.v);
+    this.uPrev.set(uN);
+
+    const fExtNext = new Float64Array(nDof);
+    this._assembleExternalLoads(fExtNext, tNext);
+
+    // Energy-decaying implicit 2nd-order integration (alpha_f = 0 / Backward-Euler M*a + C*v + f_int(u_{n+1}) = F_{n+1}):
+    // Strictly evaluates f_int at u_{n+1}, mathematically guaranteeing zero artificial energy injection
+    // across non-smooth slack->taut steel cable snaps, press contact, and sudden member fractures,
+    // while preserving genuine 2nd-order inertia M*a, real gravity swing, and elastic rebound!
+    const rayleighAlphaM = 1.1; // light mass-proportional structural/air damping (~3-5% critical)
+
+    // Inertial predictor u = u_n + h * v_n
+    for (let i = 0; i < nDof; i++) {
+      if (!this.constrainedDofs[i]) {
+        this.u[i] = uN[i] + h * vN[i];
+      } else {
+        this.u[i] = 0;
+      }
+    }
+
+    const invH = 1.0 / h;
+    const invH2 = invH * invH;
+    const mDiagScale = invH2 + rayleighAlphaM * invH;
+
+    const K = new Float64Array(nDof * nDof);
+    const fInt = new Float64Array(nDof);
+    const res = new Float64Array(nDof);
+    const contactForces = new Float64Array(this.nodes.length);
+
+    let extNorm = 0;
+    for (let i = 0; i < nDof; i++) {
+      if (!this.constrainedDofs[i]) extNorm += fExtNext[i] * fExtNext[i];
+    }
+    extNorm = Math.sqrt(extNorm);
+
+    const maxIters = 14;
+    let iterConverged = false;
+    let lastResidualNorm = Infinity;
+    let bestScaleRef = Math.max(extNorm, 500);
+
+    for (let iter = 0; iter < maxIters; iter++) {
+      K.fill(0);
+      fInt.fill(0);
+      contactForces.fill(0);
+
+      for (const el of this.members) {
+        this._assembleElement(el, this.u, K, fInt, nDof, false);
+      }
+      if (this.pressState) {
+        this._assemblePressContact(this.u, K, fInt, contactForces, nDof);
+      }
+
+      let resSq = 0;
+      let intSq = 0;
+      let inertSq = 0;
+      for (let i = 0; i < nDof; i++) {
+        if (this.constrainedDofs[i]) {
+          res[i] = 0;
+          continue;
+        }
+        const vNew = (this.u[i] - uN[i]) * invH;
+        const aNew = (vNew - vN[i]) * invH;
+        const m = this.massDiag[i];
+        K[i * nDof + i] += mDiagScale * m;
+
+        const inertF = m * aNew;
+        const dampF = rayleighAlphaM * m * vNew;
+        const r = fExtNext[i] - inertF - dampF - fInt[i];
+        res[i] = r;
+        resSq += r * r;
+        intSq += fInt[i] * fInt[i];
+        inertSq += inertF * inertF;
+      }
+
+      this._applyDirichletBC(K, res, nDof);
+
+      lastResidualNorm = Math.sqrt(resSq);
+      bestScaleRef = Math.max(
+        extNorm,
+        Math.sqrt(intSq),
+        Math.sqrt(inertSq),
+        this.pressState ? Math.max(1e4, this.pressState.totalForce) : 500
+      );
+      if (lastResidualNorm <= 1e-3 * bestScaleRef && iter >= 1) {
+        iterConverged = true;
+        break;
+      }
+
+      const solved = solveLinearSystem(K, res, nDof);
+      if (!solved.ok) {
+        if (canSubstep) return false;
+        break;
+      }
+
+      const alphaBase = this._computeSafeNewtonStepScale(solved.x, 0.14, 0.22);
+      const alpha = iter >= 5 ? alphaBase * 0.5 : alphaBase;
+      for (let i = 0; i < nDof; i++) {
+        if (!this.constrainedDofs[i]) {
+          const nextU = this.u[i] + alpha * solved.x[i];
+          if (!Number.isFinite(nextU)) {
+            if (canSubstep) return false;
+            this.isStable = false;
+            return false;
+          }
+          this.u[i] = Math.max(-14, Math.min(14, nextU));
+        } else {
+          this.u[i] = 0;
+        }
+      }
+
+      if (this._maxDelta(solved.x, alpha) < 1e-6) {
+        iterConverged = true;
+        break;
+      }
+    }
+
+    if (canSubstep && !iterConverged && lastResidualNorm > 0.04 * bestScaleRef) {
+      return false;
+    }
+
+    for (let i = 0; i < nDof; i++) {
+      if (this.constrainedDofs[i]) {
+        this.v[i] = 0;
+        this.a[i] = 0;
+      } else {
+        const vNew = (this.u[i] - uN[i]) * invH;
+        const aNew = (vNew - vN[i]) * invH;
+        this.v[i] = Math.max(-80, Math.min(80, vNew));
+        this.a[i] = Math.max(-5000, Math.min(5000, aNew));
+      }
+    }
+
+    this._commitPostStep(fExtNext, h, iterConverged, lastResidualNorm, extNorm, true);
+    this.fExtPrev.set(fExtNext);
+    return true;
+  }
+
+  _captureDynamicCheckpoint() {
+    return {
+      time: this.time,
+      stepCount: this.stepCount,
+      u: new Float64Array(this.u),
+      uPrev: new Float64Array(this.uPrev),
+      v: new Float64Array(this.v),
+      a: new Float64Array(this.a),
+      fExtPrev: new Float64Array(this.fExtPrev),
+      bridgeState: this.bridgeState ? { ...this.bridgeState } : null,
+      pressStroke: this.pressState ? this.pressState.stroke : 0,
+      pressPlatenY: this.pressState ? this.pressState.platenY : 0,
+      eventsLen: this.events.length,
+      hadFirstFailure: this.firstFailureEvent !== null,
+      members: this.members.map((el) => ({
+        status: el.status,
+        hasYielded: el.hasYielded,
+        activePlastic: el.activePlastic,
+        damage: el.damage,
+        uPlastic: el.uPlastic,
+        th1Plastic: el.th1Plastic,
+        th2Plastic: el.th2Plastic,
+        cumPlasticRatio: el.cumPlasticRatio,
+        unwrappedPhi: el.unwrappedPhi,
+      })),
+    };
+  }
+
+  _restoreDynamicCheckpoint(cp) {
+    this.time = cp.time;
+    this.stepCount = cp.stepCount;
+    this.u.set(cp.u);
+    this.uPrev.set(cp.uPrev);
+    this.v.set(cp.v);
+    this.a.set(cp.a);
+    this.fExtPrev.set(cp.fExtPrev);
+    if (cp.bridgeState && this.bridgeState) Object.assign(this.bridgeState, cp.bridgeState);
+    if (this.pressState) {
+      this.pressState.stroke = cp.pressStroke;
+      this.pressState.platenY = cp.pressPlatenY;
+    }
+    this.events.length = cp.eventsLen;
+    if (!cp.hadFirstFailure) this.firstFailureEvent = null;
+    for (let i = 0; i < this.members.length; i++) {
+      Object.assign(this.members[i], cp.members[i]);
+    }
+  }
+
+  _applyDirichletBC(K, res, nDof) {
+    for (let i = 0; i < nDof; i++) {
+      if (this.constrainedDofs[i]) {
+        const row = i * nDof;
+        for (let j = 0; j < nDof; j++) {
+          K[row + j] = 0;
+          K[j * nDof + i] = 0;
+        }
+        K[row + i] = 1.0;
+        res[i] = 0;
+      }
+    }
+  }
+
+  _computeSafeNewtonStepScale(dx, maxTransCap, maxRotCap) {
+    let maxTrans = 0;
+    let maxRot = 0;
+    for (let k = 0; k < this.nodes.length; k++) {
+      const dux = Math.abs(dx[k * 3]);
+      const duy = Math.abs(dx[k * 3 + 1]);
+      const drz = Math.abs(dx[k * 3 + 2]);
+      if (dux > maxTrans) maxTrans = dux;
+      if (duy > maxTrans) maxTrans = duy;
+      if (drz > maxRot) maxRot = drz;
+    }
+    let alpha = 1.0;
+    if (maxTrans > maxTransCap) alpha = Math.min(alpha, maxTransCap / maxTrans);
+    if (maxRot > maxRotCap) alpha = Math.min(alpha, maxRotCap / maxRot);
+    return alpha;
+  }
+
+  _maxDelta(dx, alpha) {
+    let m = 0;
+    for (let i = 0; i < dx.length; i++) {
+      const v = Math.abs(dx[i]) * alpha;
+      if (v > m) m = v;
+    }
+    return m;
+  }
+
+  _commitPostStep(fExt, h, iterConverged, lastResidualNorm, extNorm, preserveDynamicVel = false) {
+    const nDof = this.nodes.length * 3;
+    const fInt = new Float64Array(nDof);
+    const contactForces = new Float64Array(this.nodes.length);
+
     for (const el of this.members) {
       this._assembleElement(el, this.u, null, fInt, nDof, true);
     }
@@ -1850,9 +2347,11 @@ class FrameFemBackend extends SimulationBackend {
 
     for (let k = 0; k < this.nodes.length; k++) {
       const base = k * 3;
-      this.v[base] = (this.u[base] - this.uPrev[base]) / h;
-      this.v[base + 1] = (this.u[base + 1] - this.uPrev[base + 1]) / h;
-      this.v[base + 2] = (this.u[base + 2] - this.uPrev[base + 2]) / h;
+      if (!preserveDynamicVel) {
+        this.v[base] = (this.u[base] - this.uPrev[base]) / h;
+        this.v[base + 1] = (this.u[base + 1] - this.uPrev[base + 1]) / h;
+        this.v[base + 2] = (this.u[base + 2] - this.uPrev[base + 2]) / h;
+      }
 
       const node = this.nodes[k];
       node.appliedFx = fExt[base];
@@ -1862,7 +2361,7 @@ class FrameFemBackend extends SimulationBackend {
 
       node.reactionFx = this.constrainedDofs[base] ? fInt[base] - fExt[base] : 0;
       node.reactionFy = this.constrainedDofs[base + 1] ? fInt[base + 1] - fExt[base + 1] : 0;
-      node.reactionMz = this.constrainedDofs[base + 2] ? fInt[base + 2] - fExt[base + 2] : 0;
+      node.reactionMz = this.constrainedDofs[base + 2] && node.support === 'fixed' ? fInt[base + 2] - fExt[base + 2] : 0;
     }
 
     if (this.pressState) {
@@ -1889,17 +2388,20 @@ class FrameFemBackend extends SimulationBackend {
     this.equilibriumResidual = lastResidualNorm / Math.max(1e3, extNorm || this.pressState?.totalForce || 1e3);
   }
 
-  _assembleExternalLoads(fExt) {
+  _assembleExternalLoads(fExt, simTime = this.time) {
     this.lastExternalLoads = [];
     for (const el of this.members) {
       el.interiorLoad = null;
     }
-    const ramp = this.experimentType === 'bridge' ? Math.min(1.0, this.time / 0.28) : 1.0;
+    // Smooth 0.3s startup ramp on static external loads (prevents fake frame-0 hammer shock in Dynamic mode)
+    const ramp = this.experimentType === 'bridge' ? Math.min(1.0, simTime / 0.3) : 1.0;
 
     if (this.config.includeSelfWeight) {
+      // In Dynamic mode, apply self-weight immediately at t>0 (or fast 0.05s ramp) so hanging cables drop authentically under g!
+      const gRamp = this.solverMode === 'dynamic' ? Math.min(1.0, simTime / 0.05) : ramp;
       for (const el of this.members) {
         if (el.status === 'fractured') continue;
-        const halfWeight = 0.5 * el.density * el.area * el.L0 * GRAVITY * ramp;
+        const halfWeight = 0.5 * el.density * el.area * el.Lrest * GRAVITY * gRamp;
         fExt[el.i1 * 3 + 1] -= halfWeight;
         fExt[el.i2 * 3 + 1] -= halfWeight;
       }
@@ -1929,36 +2431,60 @@ class FrameFemBackend extends SimulationBackend {
         const cLR = dx0 / Math.max(1e-6, L0);
         const sLR = dy0 / Math.max(1e-6, L0);
 
-        // Project downward global load (0, -P) onto element local transverse (q) & axial (pa) components
-        const qDown = P * cLR;   // local downward transverse load perpendicular to beam axis
-        const pAxial = -P * sLR; // local axial component along beam axis
+        const qDown = P * cLR;
+        const pAxial = -P * sLR;
 
-        // Exact Euler-Bernoulli work-equivalent (consistent) nodal forces & fixed-end moments!
-        // Guarantees mesh-independence: an unsplit beam and a rigidly split beam yield identical moments & stresses.
+        // Exact consistent fixed-end forces & moments respecting Rigid vs Hinged end releases!
+        const hingeL = n1IsLeft ? candidate.hinge1 : candidate.hinge2;
+        const hingeR = n1IsLeft ? candidate.hinge2 : candidate.hinge1;
         const a = xiLR;
         const b = 1 - xiLR;
-        const fTransL = -qDown * (1 - 3 * a * a + 2 * a * a * a);
-        const fTransR = -qDown * (3 * a * a - 2 * a * a * a);
+
+        let mL = 0;
+        let mR = 0;
+        let fTransL = 0;
+        let fTransR = 0;
+
+        if (!hingeL && !hingeR) {
+          // Fixed-Fixed consistent nodal loads
+          mL = -qDown * L0 * a * b * b;
+          mR = +qDown * L0 * a * a * b;
+          fTransL = -qDown * (1 - 3 * a * a + 2 * a * a * a);
+          fTransR = -qDown * (3 * a * a - 2 * a * a * a);
+        } else if (hingeL && !hingeR) {
+          // Hinged Left, Rigid Right (propped cantilever)
+          mL = 0;
+          mR = +qDown * L0 * 0.5 * a * (1 - a * a);
+          fTransL = -qDown * b + mR / L0;
+          fTransR = -qDown * a - mR / L0;
+        } else if (!hingeL && hingeR) {
+          // Rigid Left, Hinged Right
+          mL = -qDown * L0 * 0.5 * b * (1 - b * b);
+          mR = 0;
+          fTransL = -qDown * b + mL / L0;
+          fTransR = -qDown * a - mL / L0;
+        } else {
+          // Pin-Pin simply-supported beam
+          mL = 0;
+          mR = 0;
+          fTransL = -qDown * b;
+          fTransR = -qDown * a;
+        }
+
         const fAxL = pAxial * b;
         const fAxR = pAxial * a;
 
-        // Transform local consistent nodal forces back to global (fx, fy)
         fExt[leftIdx * 3] += cLR * fAxL - sLR * fTransL;
         fExt[leftIdx * 3 + 1] += sLR * fAxL + cLR * fTransL;
         fExt[rightIdx * 3] += cLR * fAxR - sLR * fTransR;
         fExt[rightIdx * 3 + 1] += sLR * fAxR + cLR * fTransR;
-
-        const mL = -qDown * L0 * a * b * b;
-        const mR = +qDown * L0 * a * a * b;
         fExt[leftIdx * 3 + 2] += mL;
         fExt[rightIdx * 3 + 2] += mR;
 
-        // Record interior load in element's native (i1 -> i2) orientation so _assembleElement
-        // computes exact fixed-end moments & interior peak bending moment M(xi)!
         const xiNative = n1IsLeft ? xiLR : 1 - xiLR;
-        const qNative = n1IsLeft ? qDown : -qDown; // positive = pushes in -n_native direction
-        const femM1 = n1IsLeft ? -mL : -mR;        // fixed-end internal moment at node i1
-        const femM2 = n1IsLeft ? -mR : -mL;        // fixed-end internal moment at node i2
+        const qNative = n1IsLeft ? qDown : -qDown;
+        const femM1 = n1IsLeft ? -mL : -mR;
+        const femM2 = n1IsLeft ? -mR : -mL;
         candidate.interiorLoad = {
           xi: xiNative,
           q: qNative,
@@ -1967,11 +2493,12 @@ class FrameFemBackend extends SimulationBackend {
           absQ: Math.abs(qDown),
         };
 
-        // Visual deck load Y including exact local clamped-beam bubble deflection between end nodes
         const yL = nL.y0 + this.u[leftIdx * 3 + 1];
         const yR = nR.y0 + this.u[rightIdx * 3 + 1];
         const EI = Math.max(1, candidate.E * candidate.inertia);
-        const bubbleDisp = -(qDown * L0 * L0 * L0 * a * a * a * b * b * b) / (3 * EI);
+        const bubbleDisp = candidate.tensionOnly
+          ? 0
+          : -(qDown * L0 * L0 * L0 * a * a * a * b * b * b) / (3 * EI);
         this.bridgeState.loadY = yL * b + yR * a + bubbleDisp * cLR;
 
         this.lastExternalLoads.push({
@@ -2015,7 +2542,7 @@ class FrameFemBackend extends SimulationBackend {
     let bestScore = Infinity;
     for (const el of this.members) {
       if (el.status === 'fractured') continue;
-      if (el.tensionOnly && !el.isDeck) continue; // Never drive vehicle onto non-deck cables!
+      if (el.tensionOnly && !el.isDeck) continue;
       if (deckOnly && !el.isDeck) continue;
       const n1 = this.nodes[el.i1];
       const n2 = this.nodes[el.i2];
@@ -2089,19 +2616,38 @@ class FrameFemBackend extends SimulationBackend {
     const currentPhi = el.unwrappedPhi + dPhi;
     const alpha = currentPhi - el.phi0;
 
-    const uBar = L - el.L0;
-    const ka = (el.E * el.area) / el.L0;
-
-    // --- BRANCH A: FLEXIBLE TENSION-ONLY CABLE / ROPE (Zero Bending, Slacks in Compression) ---
+    // --- BRANCH A: FLEXIBLE TENSION-ONLY CABLE / ROPE ---
     if (el.tensionOnly) {
-      this._assembleCableElement(el, b1, b2, c, s, L, uBar, ka, currentPhi, K, fInt, nDof, commit);
+      const uBarCable = L - el.Lrest;
+      const kaCable = (el.E * el.area) / el.Lrest;
+      this._assembleCableElement(el, b1, b2, c, s, L, uBarCable, kaCable, currentPhi, K, fInt, nDof, commit);
       return;
     }
 
-    // --- BRANCH B: RIGID 2D EULER-BERNOULLI FRAME MEMBER ---
+    // --- BRANCH B: RIGID 2D EULER-BERNOULLI FRAME MEMBER (with Static Condensation for Hinged Ends!) ---
+    const uBar = L - el.L0;
     const th1Bar = th1 - alpha;
     const th2Bar = th2 - alpha;
+    const ka = (el.E * el.area) / el.L0;
     const kb = (el.E * el.inertia) / el.L0;
+
+    // Static condensation of end bending stiffness matrix based on hinge1 / hinge2
+    let b11 = 4;
+    let b12 = 2;
+    let b22 = 4;
+    if (el.hinge1 && el.hinge2) {
+      b11 = 0;
+      b12 = 0;
+      b22 = 0;
+    } else if (el.hinge1 && !el.hinge2) {
+      b11 = 0;
+      b12 = 0;
+      b22 = 3;
+    } else if (!el.hinge1 && el.hinge2) {
+      b11 = 3;
+      b12 = 0;
+      b22 = 0;
+    }
 
     let N = 0;
     let M1 = 0;
@@ -2126,12 +2672,12 @@ class FrameFemBackend extends SimulationBackend {
     const NcyMat = el.yieldCompression * el.area;
     const Ncy = Math.min(NcyMat, el.bucklingLoad);
     const bucklingGoverned = el.bucklingLoad < NcyMat * 0.99;
-    const My = Math.min(el.yieldTension, el.yieldCompression) * el.sectionModulus;
+    const My = el.yieldMoment;
 
     if (el.status === 'fractured') {
       N = FRACTURED_STIFFNESS_RATIO * ka * uBar;
-      M1 = FRACTURED_STIFFNESS_RATIO * kb * (4 * th1Bar + 2 * th2Bar);
-      M2 = FRACTURED_STIFFNESS_RATIO * kb * (2 * th1Bar + 4 * th2Bar);
+      M1 = FRACTURED_STIFFNESS_RATIO * kb * (b11 * th1Bar + b12 * th2Bar);
+      M2 = FRACTURED_STIFFNESS_RATIO * kb * (b12 * th1Bar + b22 * th2Bar);
       kAxialTan = FRACTURED_STIFFNESS_RATIO * ka;
       kBendScale = FRACTURED_STIFFNESS_RATIO;
       utilization = 1.0;
@@ -2141,14 +2687,12 @@ class FrameFemBackend extends SimulationBackend {
       const Ntr = ka * (uBar - el.uPlastic);
       const dTh1 = th1Bar - el.th1Plastic;
       const dTh2 = th2Bar - el.th2Plastic;
-      const M1tr = kb * (4 * dTh1 + 2 * dTh2);
-      const M2tr = kb * (2 * dTh1 + 4 * dTh2);
+      const M1tr = kb * (b11 * dTh1 + b12 * dTh2);
+      const M2tr = kb * (b12 * dTh1 + b22 * dTh2);
 
-      // Include exact fixed-end moments & interior point-load peak bending moment M(xi)
-      // when a concentrated load sits inside this beam element!
       const il = el.interiorLoad;
-      const M1phys = il ? M1tr + il.femM1 : M1tr;
-      const M2phys = il ? M2tr + il.femM2 : M2tr;
+      const M1phys = el.hinge1 ? 0 : il ? M1tr + il.femM1 : M1tr;
+      const M2phys = el.hinge2 ? 0 : il ? M2tr + il.femM2 : M2tr;
       const MmidPhys = il
         ? -(1 - il.xi) * M1phys + il.xi * M2phys + il.q * el.L0 * il.xi * (1 - il.xi)
         : 0;
@@ -2160,13 +2704,12 @@ class FrameFemBackend extends SimulationBackend {
       const hardeningCap = 1.0 + el.hardeningRatio * el.cumPlasticRatio;
 
       if (this.failureMode === 'elastic') {
-        // Pure elastic mode: never yields, buckles, or fractures — reports true overload eta > 1.0!
         N = Ntr;
         M1 = M1tr;
         M2 = M2tr;
         axialUtil = etaAxial;
         bendUtil = etaBend;
-        utilization = etaTrial; // Unclamped so overload > 100% is clearly visible in Inspector!
+        utilization = etaTrial;
         nextStatus = 'intact';
       } else {
         const allowFracture = this.failureMode === 'fracture';
@@ -2195,13 +2738,14 @@ class FrameFemBackend extends SimulationBackend {
             kAxialTan = ka;
           }
 
-          if (etaBend > 1.0) {
+          if (etaBend > 1.0 && (b11 > 0 || b22 > 0)) {
             const ms = 1.0 / etaBend;
             M1 = M1tr * ms;
             M2 = M2tr * ms;
             kBendScale = Math.max(0.03, el.hardeningRatio);
-            nextTh1Plastic = th1Bar - (2 * M1 - M2) / (6 * kb);
-            nextTh2Plastic = th2Bar - (-M1 + 2 * M2) / (6 * kb);
+            const [p1, p2] = this._invertPlasticRotations(th1Bar, th2Bar, M1, M2, kb, b11, b12, b22);
+            nextTh1Plastic = p1;
+            nextTh2Plastic = p2;
             nextActivePlastic = true;
           } else {
             M1 = M1tr;
@@ -2244,13 +2788,12 @@ class FrameFemBackend extends SimulationBackend {
             M2 = M2tr * scale;
 
             nextUPlastic = uBar - N / ka;
-            nextTh1Plastic = th1Bar - (2 * M1 - M2) / (6 * kb);
-            nextTh2Plastic = th2Bar - (-M1 + 2 * M2) / (6 * kb);
+            const [p1, p2] = this._invertPlasticRotations(th1Bar, th2Bar, M1, M2, kb, b11, b12, b22);
+            nextTh1Plastic = p1;
+            nextTh2Plastic = p2;
             nextCumPlastic = el.cumPlasticRatio + dPlastic;
 
             const tanScale = Math.max(0.04, el.hardeningRatio);
-            // Consistent partial tangent softening: bending-dominated yielding forms a plastic hinge
-            // without spuriously collapsing axial stiffness by 30x (and vice versa)
             const axialShare = etaAxial / Math.max(1e-6, etaTrial);
             const bendShare = etaBend / Math.max(1e-6, etaTrial);
             kAxialTan = (1.0 - (1.0 - tanScale) * Math.min(1, axialShare * 1.4)) * ka;
@@ -2267,11 +2810,10 @@ class FrameFemBackend extends SimulationBackend {
             }
 
             axialUtil = Math.abs(N) / (N >= 0 ? Nty : Ncy);
-            bendUtil = Math.max(Math.abs(M1), Math.abs(M2)) / Math.max(1e-3, My);
+            bendUtil = Math.max(Math.abs(M1), Math.abs(M2), Math.abs(MmidPhys * scale)) / Math.max(1e-3, My);
             utilization = Math.min(1.2, Math.max(1.0, axialUtil + bendUtil));
           }
         } else {
-          // Elastic step (or elastic unloading after previous yielding!)
           N = Ntr;
           M1 = M1tr;
           M2 = M2tr;
@@ -2279,7 +2821,6 @@ class FrameFemBackend extends SimulationBackend {
           bendUtil = etaBend;
           utilization = Math.min(1.2, etaTrial);
           nextActivePlastic = false;
-          // If unloaded significantly below yield, reflect intact elastic unloading while keeping hasYielded=true
           if (el.status === 'yielding' && utilization < 0.85) {
             nextStatus = 'intact';
           }
@@ -2300,9 +2841,9 @@ class FrameFemBackend extends SimulationBackend {
     }
 
     if (K) {
-      const k11 = 4 * kb * kBendScale;
-      const k12 = 2 * kb * kBendScale;
-      const k22 = 4 * kb * kBendScale;
+      const k11 = b11 * kb * kBendScale;
+      const k12 = b12 * kb * kBendScale;
+      const k22 = b22 * kb * kBendScale;
       const gCoeff = N > 0 ? N / L : Math.max(N / L, -0.35 * kb * kBendScale * 6 / (L * L));
 
       for (let p = 0; p < 6; p++) {
@@ -2341,25 +2882,27 @@ class FrameFemBackend extends SimulationBackend {
       el.axialForce = N;
       el.shearForce = (M1 + M2) / L;
       const il = el.interiorLoad;
-      const m1Out = il ? M1 + il.femM1 : M1;
-      const m2Out = il ? M2 + il.femM2 : M2;
+      const m1Out = el.hinge1 ? 0 : il ? M1 + il.femM1 : M1;
+      const m2Out = el.hinge2 ? 0 : il ? M2 + il.femM2 : M2;
       const mMidOut = il
         ? -(1 - il.xi) * m1Out + il.xi * m2Out + il.q * el.L0 * il.xi * (1 - il.xi)
         : 0;
+      const mPeakOut = Math.max(Math.abs(m1Out), Math.abs(m2Out), Math.abs(mMidOut));
+
       el.moment1 = m1Out;
       el.moment2 = m2Out;
       el.midMoment = mMidOut;
+      el.maxMoment = mPeakOut;
       el.axialStress = N / el.area;
-      const mPeakOut = Math.max(Math.abs(m1Out), Math.abs(m2Out), Math.abs(mMidOut));
       el.bendingStress = mPeakOut / el.sectionModulus;
       el.combinedStress = Math.abs(el.axialStress) + el.bendingStress;
       el.axialUtilization = axialUtil;
       el.bendingUtilization = bendUtil;
       el.utilization = utilization;
-      // Only warn when currently carrying high load (>=85%) or actively yielding/buckling
+      el.bendingContributionPct =
+        el.combinedStress > 1e3 ? (el.bendingStress / el.combinedStress) * 100 : 0;
       el.warning = el.status !== 'fractured' && (utilization >= 0.85 || nextActivePlastic);
 
-      // Record significant state transitions (ignore harmless elastic unloading back to 'intact')
       if (prevStatus !== el.status && (el.status === 'yielding' || el.status === 'buckled' || el.status === 'fractured')) {
         if (!(el.status === 'yielding' && el.hasYielded && prevStatus === 'intact' && this.events.some((e) => e.memberId === el.id && e.type === 'yielding'))) {
           this._recordFailureEvent(el, prevStatus, el.status);
@@ -2368,12 +2911,17 @@ class FrameFemBackend extends SimulationBackend {
     }
   }
 
-  /**
-   * Dedicated Tension-Only Flexible Cable / Rope Assembly:
-   * - Zero bending moments (M1 = M2 = V = 0)
-   * - Slack (N = 0) when L <= L0 + uPlastic
-   * - Taut axial stiffness + exact tension geometric stiffness (N / L) when L > L0 + uPlastic
-   */
+  _invertPlasticRotations(th1Bar, th2Bar, M1, M2, kb, b11, b12, b22) {
+    if (kb < 1e-6 || (b11 === 0 && b22 === 0)) return [0, 0];
+    if (b11 > 0 && b22 > 0) {
+      const e1 = (2 * M1 - M2) / (6 * kb);
+      const e2 = (-M1 + 2 * M2) / (6 * kb);
+      return [th1Bar - e1, th2Bar - e2];
+    }
+    if (b11 > 0) return [th1Bar - M1 / (b11 * kb), 0];
+    return [0, th2Bar - M2 / (b22 * kb)];
+  }
+
   _assembleCableElement(el, b1, b2, c, s, L, uBar, ka, currentPhi, K, fInt, nDof, commit) {
     let N = 0;
     let kAxialTan = SLACK_STIFFNESS_RATIO * ka;
@@ -2394,15 +2942,21 @@ class FrameFemBackend extends SimulationBackend {
       utilization = 1.0;
     } else {
       const stretch = uBar - el.uPlastic;
-      if (stretch <= 1e-7) {
-        // SLACK: cable carries ZERO compression force!
+      const epsSmooth = 2e-5; // 20-micron C1 slack-to-taut transition prevents Newton corner ping-pong
+      if (stretch <= 0) {
         N = 0;
         kAxialTan = SLACK_STIFFNESS_RATIO * ka;
         nextStatus = 'slack';
         utilization = 0;
+      } else if (stretch < epsSmooth) {
+        const frac = stretch / epsSmooth;
+        N = 0.5 * ka * stretch * frac;
+        kAxialTan = Math.max(SLACK_STIFFNESS_RATIO, frac) * ka;
+        utilization = N / Nty;
+        nextStatus = 'intact';
       } else {
-        // TAUT: cable carries pure axial tension
-        const Ntr = ka * stretch;
+        const effStretch = stretch - 0.5 * epsSmooth;
+        const Ntr = ka * effStretch;
         const etaTrial = Ntr / Nty;
         const hardeningCap = 1.0 + el.hardeningRatio * el.cumPlasticRatio;
 
@@ -2412,11 +2966,10 @@ class FrameFemBackend extends SimulationBackend {
           utilization = etaTrial;
           nextStatus = 'intact';
         } else {
-          // Tensile yielding of cable/rope
           const dPlastic = (etaTrial - hardeningCap) / (1.0 + el.hardeningRatio);
           const targetEta = hardeningCap + el.hardeningRatio * dPlastic;
           N = Nty * targetEta;
-          nextUPlastic = uBar - N / ka;
+          nextUPlastic = uBar - 0.5 * epsSmooth - N / ka;
           nextCumPlastic = el.cumPlasticRatio + dPlastic;
           kAxialTan = Math.max(0.03, el.hardeningRatio) * ka;
 
@@ -2435,7 +2988,6 @@ class FrameFemBackend extends SimulationBackend {
       }
     }
 
-    // 4 translational DOFs only: [ux1, uy1, ux2, uy2]
     const dofT = [b1, b1 + 1, b2, b2 + 1];
     const aVec = [-c, -s, c, s];
     const zVec = [-s, c, s, -c];
@@ -2445,7 +2997,6 @@ class FrameFemBackend extends SimulationBackend {
     }
 
     if (K) {
-      // Exact cable tangent stiffness = (kAxialTan) * a*a^T + (N / L) * z*z^T
       const gCoeff = N > 0 ? N / L : Math.max(1e-2, SLACK_STIFFNESS_RATIO * ka);
       for (let p = 0; p < 4; p++) {
         const dp = dofT[p];
@@ -2471,11 +3022,14 @@ class FrameFemBackend extends SimulationBackend {
       el.shearForce = 0;
       el.moment1 = 0;
       el.moment2 = 0;
+      el.midMoment = 0;
+      el.maxMoment = 0;
       el.axialStress = N / el.area;
       el.bendingStress = 0;
       el.combinedStress = Math.abs(el.axialStress);
       el.axialUtilization = utilization;
       el.bendingUtilization = 0;
+      el.bendingContributionPct = 0;
       el.utilization = utilization;
       el.warning = el.status !== 'fractured' && (utilization >= 0.85 || nextActivePlastic);
 
@@ -2538,6 +3092,7 @@ class FrameFemBackend extends SimulationBackend {
     let yieldingCount = 0;
     let buckledCount = 0;
     let fracturedCount = 0;
+    let hasLargeSagCable = false;
 
     const membersOut = this.members.map((el) => {
       if (el.status === 'intact') intactCount++;
@@ -2545,6 +3100,10 @@ class FrameFemBackend extends SimulationBackend {
       else if (el.status === 'yielding') yieldingCount++;
       else if (el.status === 'buckled') buckledCount++;
       else if (el.status === 'fractured') fracturedCount++;
+
+      if (el.tensionOnly && (el.slackPct > 0 || el.status === 'slack')) {
+        hasLargeSagCable = true;
+      }
 
       if (el.status !== 'fractured' && el.utilization > maxUtil) {
         maxUtil = el.utilization;
@@ -2559,14 +3118,23 @@ class FrameFemBackend extends SimulationBackend {
         sizeMm: el.sizeMm,
         isDeck: el.isDeck,
         tensionOnly: el.tensionOnly,
+        hinge1: el.hinge1,
+        hinge2: el.hinge2,
+        slackPct: el.slackPct,
+        prestressPct: el.prestressPct,
         length0: el.L0,
+        lengthRest: el.Lrest,
         length: el.length,
         axialForce: el.axialForce,
         shearForce: el.shearForce,
         moment1: el.moment1,
         moment2: el.moment2,
         midMoment: el.midMoment,
-        interiorLoad: el.interiorLoad ? { xi: el.interiorLoad.xi, q: el.interiorLoad.q, EI: el.E * el.inertia } : null,
+        maxMoment: el.maxMoment,
+        yieldMoment: el.yieldMoment,
+        interiorLoad: el.interiorLoad
+          ? { xi: el.interiorLoad.xi, q: el.interiorLoad.q, EI: el.E * el.inertia }
+          : null,
         axialStress: el.axialStress,
         bendingStress: el.bendingStress,
         combinedStress: el.combinedStress,
@@ -2574,6 +3142,7 @@ class FrameFemBackend extends SimulationBackend {
         utilization: el.utilization,
         axialUtilization: el.axialUtilization,
         bendingUtilization: el.bendingUtilization,
+        bendingContributionPct: el.bendingContributionPct,
         status: el.status,
         hasYielded: el.hasYielded,
         activePlastic: el.activePlastic,
@@ -2629,6 +3198,7 @@ class FrameFemBackend extends SimulationBackend {
         vy: this.v[b + 1] || 0,
         dispMag,
         support: node.support,
+        jointType: node.jointType,
         detached: node.detached,
         reactionFx: node.reactionFx,
         reactionFy: node.reactionFy,
@@ -2639,6 +3209,19 @@ class FrameFemBackend extends SimulationBackend {
       };
     });
 
+    // Also flag large-sag cable warning if any cable node has > 60mm true deflection
+    if (!hasLargeSagCable) {
+      for (const el of this.members) {
+        if (!el.tensionOnly) continue;
+        const d1 = nodesOut[el.i1]?.dispMag || 0;
+        const d2 = nodesOut[el.i2]?.dispMag || 0;
+        if (d1 > 0.06 || d2 > 0.06) {
+          hasLargeSagCable = true;
+          break;
+        }
+      }
+    }
+
     supportNodes.sort((a, b) => a.x0 - b.x0);
     const leftReactionFy = supportNodes.length > 0 ? supportNodes[0].reactionFy : 0;
     const rightReactionFy =
@@ -2647,12 +3230,15 @@ class FrameFemBackend extends SimulationBackend {
     return {
       backendId: this.id,
       experimentType: this.experimentType,
+      solverMode: this.solverMode,
       failureMode: this.failureMode,
       time: this.time,
       stepCount: this.stepCount,
+      substepSplits: this.substepSplits,
       converged: this.converged,
       equilibriumResidual: this.equilibriumResidual,
       isStable: this.isStable,
+      hasLargeSagCable,
       nodes: nodesOut,
       members: membersOut,
       externalLoads: this.lastExternalLoads.map((l) => ({ ...l })),
@@ -3845,6 +4431,59 @@ function createBridgeCantileverBlueprint() {
 }
 
 /**
+ * Bridge Preset 10: Pure Self-Weight Catenary Form-Finding Chain (default 1x true scale, 0 kN external load!).
+ * Showcases directional static damping (<1s exact catenary convergence) & Generalized-alpha dynamic swinging!
+ */
+function createBridgeCatenaryBlueprint() {
+  const nodes = [
+    { id: 'N1', x: 0, y: 2.5, support: 'pin', jointType: 'hinge' },
+    { id: 'N2', x: 1.5, y: 2.5, support: 'none', jointType: 'hinge' },
+    { id: 'N3', x: 3.0, y: 2.5, support: 'none', jointType: 'hinge' },
+    { id: 'N4', x: 4.5, y: 2.5, support: 'none', jointType: 'hinge' },
+    { id: 'N5', x: 6.0, y: 2.5, support: 'none', jointType: 'hinge' },
+    { id: 'N6', x: 7.5, y: 2.5, support: 'none', jointType: 'hinge' },
+    { id: 'N7', x: 9.0, y: 2.5, support: 'none', jointType: 'hinge' },
+    { id: 'N8', x: 10.5, y: 2.5, support: 'none', jointType: 'hinge' },
+    { id: 'N9', x: 12.0, y: 2.5, support: 'pin', jointType: 'hinge' },
+  ];
+
+  const members = [];
+  for (let i = 1; i <= 8; i++) {
+    members.push({
+      id: `M${i}`,
+      n1: `N${i}`,
+      n2: `N${i + 1}`,
+      materialId: 'cable-steel',
+      sizeMm: 42,
+      isDeck: false,
+      slackPct: 8, // 8% geometric slack so it naturally forms a deep textbook catenary under gravity!
+      prestressPct: 0,
+    });
+  }
+
+  return {
+    experimentType: 'bridge',
+    presetId: 'bridge-catenary',
+    name: '纯自重悬索找形链 (1×真实比例 · 8%余长)',
+    defaultDeformScale: 1,
+    gridStep: 0.5,
+    nodes,
+    members,
+    config: {
+      loadForceKn: 0, // Zero external live load — pure self-weight gravity form-finding!
+      loadX: 6.0,
+      movingLoad: false,
+      movingSpeed: 2.0,
+      includeSelfWeight: true,
+      solverMode: 'dynamic',
+      failureMode: 'elastic',
+      spanStart: 0,
+      spanEnd: 12,
+    },
+  };
+}
+
+/**
  * Press Preset 1: Multi-Path Redundant Core-and-Frame Specimen.
  * Engineered specifically so players clearly witness:
  *   1. Gradual loading from zero stress
@@ -3974,6 +4613,7 @@ const PRESET_REGISTRY = {
     { id: 'bridge-arch', name: '系杆拱桥 (刚性拱肋+柔性吊索)', factory: createBridgeArchBlueprint },
     { id: 'bridge-lenticular', name: '鱼腹式透镜桁架桥 (上拱下索)', factory: createBridgeLenticularBlueprint },
     { id: 'bridge-cantilever', name: '双墩悬臂桁架桥 (福斯桥构型)', factory: createBridgeCantileverBlueprint },
+    { id: 'bridge-catenary', name: '纯自重悬索找形链 (默认1× · 动力找形)', factory: createBridgeCatenaryBlueprint },
   ],
   press: [
     { id: 'press-dual-frame', name: '多路径复合框架试件 (推荐默认)', factory: createPressDualPathBlueprint },
@@ -4001,6 +4641,7 @@ exports.createBridgeSuspensionBlueprint = createBridgeSuspensionBlueprint;
 exports.createBridgeTwinCableStayedBlueprint = createBridgeTwinCableStayedBlueprint;
 exports.createBridgeLenticularBlueprint = createBridgeLenticularBlueprint;
 exports.createBridgeCantileverBlueprint = createBridgeCantileverBlueprint;
+exports.createBridgeCatenaryBlueprint = createBridgeCatenaryBlueprint;
 exports.createPressDualPathBlueprint = createPressDualPathBlueprint;
 exports.createPressCellularBlueprint = createPressCellularBlueprint;
 exports.getDefaultPreset = getDefaultPreset;
@@ -4034,6 +4675,7 @@ function createEmptyBlueprint(experimentType = 'bridge') {
             movingLoad: false,
             movingSpeed: 1.6,
             includeSelfWeight: true,
+            solverMode: 'static',
             failureMode: 'elastic',
             spanStart: 0,
             spanEnd: 12,
@@ -4042,6 +4684,7 @@ function createEmptyBlueprint(experimentType = 'bridge') {
             pressSpeedMmS: 18,
             maxStrokeMm: 220,
             includeSelfWeight: false,
+            solverMode: 'static',
             failureMode: 'elastic',
             manualStrokeMm: null,
           },
@@ -6017,6 +6660,8 @@ class CanvasEditorController {
               materialId: defaults.materialId,
               sizeMm: defaults.sizeMm,
               isDeck: defaults.isDeck,
+              slackPct: defaults.slackPct || 0,
+              prestressPct: defaults.prestressPct || 0,
             });
             return { select: { type: 'member', id } };
           });

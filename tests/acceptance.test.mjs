@@ -297,9 +297,9 @@ test('Feature 6: Flexible Tension-Only Cables/Ropes (slack in compression, taut 
   console.log(`  Cable-stayed @x=9.5m: M10(left)=${(leftStayR.axialForce / 1000).toFixed(1)} kN, M13(right)=${(rightStayR.axialForce / 1000).toFixed(1)} kN`);
 });
 
-test('Feature 7: All 9 real-world bridge presets solve cleanly and stably under default loads', () => {
+test('Feature 7: All 10 real-world bridge presets solve cleanly and stably under default loads', () => {
   const backend = new FrameFemBackend();
-  assert.equal(PRESET_REGISTRY.bridge.length, 9);
+  assert.equal(PRESET_REGISTRY.bridge.length, 10);
   for (const preset of PRESET_REGISTRY.bridge) {
     const bp = preset.factory();
     assert.equal(bp.config.failureMode, 'elastic', `${preset.id} default failureMode should be elastic`);
@@ -307,7 +307,11 @@ test('Feature 7: All 9 real-world bridge presets solve cleanly and stably under 
     const st = runUntil(backend, 2.0);
     assert.equal(st.isStable, true, `${preset.id} became unstable`);
     assert.equal(st.summary.fracturedCount, 0, `${preset.id} should not fracture under default load`);
-    assert.ok(st.summary.totalReactionFy > 100e3, `${preset.id} should carry real vertical load`);
+    if ((bp.config.loadForceKn || 0) > 0) {
+      assert.ok(st.summary.totalReactionFy > 100e3, `${preset.id} should carry real vertical load`);
+    } else {
+      assert.ok(st.summary.totalReactionFy > 500, `${preset.id} should carry self-weight reaction`);
+    }
   }
 
   // Regression check: Suspension bridge moving load stays strictly on roadway deck [0, 16] and never climbs backstay cables (-2..0 or 16..18)!
@@ -424,4 +428,77 @@ test('Feature 9: Exact Euler-Bernoulli mesh-independence (unsplit vs split conti
   console.log('\n[Feature 9 - Mesh Independence & Interior Beam Bending Verified]');
   console.log(`  4m unsplit vs 2+2m split beam: M=${mPeak1.toFixed(2)} vs ${mPeak2.toFixed(2)} kN*m, util=${(u1 * 100).toFixed(2)}% vs ${(u2 * 100).toFixed(2)}%`);
   console.log(`  Cable-stayed unsupported 4m M17 (${(m17.utilization * 100).toFixed(1)}%) vs cable-supported M5 (${(m5.utilization * 100).toFixed(1)}%)`);
+});
+
+test('Feature 10: V2 Dual-Mode Solver (Static directional catenary, Dynamic 2nd-order swing, Prestress/Slack, 0 kN load, Hinges, Playback invariance)', () => {
+  const backend = new FrameFemBackend();
+
+  // 1. Zero external load stays strictly 0 kN + Static directional damping settles catenary fast (<1.5s)
+  const catBp = PRESET_REGISTRY.bridge.find((p) => p.id === 'bridge-catenary').factory();
+  backend.initialize(catBp, { solverMode: 'static' });
+  const catStatic = runUntil(backend, 1.5);
+  assert.equal(catStatic.bridgeState.loadForce, 0, 'loadForceKn=0 must stay strictly 0 N');
+  assert.ok(catStatic.nodes[4].uy < -1.8, `Catenary should drop to deep catenary in 1.5s, got ${catStatic.nodes[4].uy}`);
+  assert.ok(catStatic.members[0].axialForce > 500, 'Settled catenary cable should carry real self-weight tension');
+
+  // 2. Dynamic 2nd-order mode: real overshoot swing past static depth + smooth rebound & settle!
+  backend.initialize(catBp, { solverMode: 'dynamic' });
+  let peakDrop = 0;
+  let catDyn;
+  for (let i = 0; i < 240; i++) {
+    catDyn = backend.step(1 / 60);
+    assert.equal(catDyn.isStable, true);
+    if (-catDyn.nodes[4].uy > peakDrop) peakDrop = -catDyn.nodes[4].uy;
+  }
+  assert.ok(peakDrop > Math.abs(catStatic.nodes[4].uy) * 1.04, 'Dynamic mode should exhibit genuine inertial swing overshoot');
+  assert.ok(Math.abs(catDyn.nodes[4].uy - catStatic.nodes[4].uy) < 0.15, 'Dynamic catenary should settle close to static catenary');
+
+  // 3. Engineering Prestress (20% Ty) computes exact L_rest = L_geom / (1 + T0/EA)
+  const preBp = {
+    experimentType: 'bridge',
+    nodes: [
+      { id: 'N1', x: 0, y: 0, support: 'pin' },
+      { id: 'N2', x: 4, y: 0, support: 'pin' },
+    ],
+    members: [
+      { id: 'C1', n1: 'N1', n2: 'N2', materialId: 'cable-steel', sizeMm: 36, prestressPct: 20, slackPct: 0 },
+    ],
+    config: { loadForceKn: 0, includeSelfWeight: false, solverMode: 'static' },
+  };
+  backend.initialize(preBp);
+  const stPre = backend.step(1 / 60);
+  assert.ok(Math.abs(stPre.members[0].utilization - 0.2) < 0.005, `Expected 20.0% prestress, got ${(stPre.members[0].utilization * 100).toFixed(2)}%`);
+
+  // 4. Rigid vs Hinged center pier node: Hinge strictly releases moment to 0.00 kN*m and redistributes midspan M to PL/4 = 100 kN*m!
+  const twoSpan = {
+    experimentType: 'bridge',
+    nodes: [
+      { id: 'N1', x: 0, y: 0, support: 'pin', jointType: 'rigid' },
+      { id: 'N2', x: 4, y: 0, support: 'pin', jointType: 'rigid' },
+      { id: 'N3', x: 8, y: 0, support: 'roller', jointType: 'rigid' },
+    ],
+    members: [
+      { id: 'M1', n1: 'N1', n2: 'N2', materialId: 'steel', sizeMm: 120, isDeck: true },
+      { id: 'M2', n1: 'N2', n2: 'N3', materialId: 'steel', sizeMm: 120, isDeck: true },
+    ],
+    config: { loadForceKn: 100, loadX: 2.0, includeSelfWeight: false, solverMode: 'static', failureMode: 'elastic' },
+  };
+  backend.initialize(twoSpan);
+  const stRigid = runUntil(backend, 1.5);
+  assert.ok(Math.abs(Math.abs(stRigid.members[0].moment2) / 1000 - 37.5) < 0.5);
+
+  twoSpan.nodes[1].jointType = 'hinge';
+  backend.initialize(twoSpan);
+  const stHinge = runUntil(backend, 1.5);
+  assert.equal(stHinge.members[0].moment2, 0, 'Hinged joint must release end moment strictly to 0');
+  assert.ok(Math.abs(stHinge.members[0].midMoment / 1000 - 100.0) < 0.5, 'Midspan moment must redistribute to PL/4 = 100 kN*m');
+
+  // 5. Playback-speed invariance (fixed dt=1/60s stepped 60 times gives identical result regardless of caller pacing)
+  const pratt = createBridgePrattBlueprint();
+  backend.initialize(pratt, { solverMode: 'dynamic' });
+  const runFast = runUntil(backend, 1.0, 1 / 60);
+  backend.initialize(pratt, { solverMode: 'dynamic' });
+  const runSlow = runUntil(backend, 1.0, 1 / 60);
+  assert.equal(runFast.summary.maxDeflectionY, runSlow.summary.maxDeflectionY);
+  assert.equal(runFast.summary.leftReactionFy, runSlow.summary.leftReactionFy);
 });

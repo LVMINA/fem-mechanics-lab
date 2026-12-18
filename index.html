@@ -126,6 +126,24 @@
                 <span>标记为桥面承重构件 (Deck)</span>
               </label>
             </div>
+
+            <!-- Flexible Cable Split Parameters: Slack (0..20%) vs Prestress (0..60% Ty) -->
+            <div id="cable-params-box" class="cable-params-box hidden">
+              <div class="form-row">
+                <div class="label-split">
+                  <label for="rng-cable-slack">松弛余长 (Slack)</label>
+                  <span id="lbl-cable-slack" class="mono">0%</span>
+                </div>
+                <input type="range" id="rng-cable-slack" min="0" max="20" step="0.5" value="0" />
+              </div>
+              <div class="form-row">
+                <div class="label-split">
+                  <label for="rng-cable-prestress">初始预拉力 (Prestress)</label>
+                  <span id="lbl-cable-prestress" class="mono">0% (0 kN)</span>
+                </div>
+                <input type="range" id="rng-cable-prestress" min="0" max="60" step="1" value="0" />
+              </div>
+            </div>
           </div>
         </section>
 
@@ -144,7 +162,7 @@
                 <label for="rng-bridge-force">集中载荷大小 P</label>
                 <span id="lbl-bridge-force" class="mono">560 kN</span>
               </div>
-              <input type="range" id="rng-bridge-force" min="50" max="1400" step="10" value="560" />
+              <input type="range" id="rng-bridge-force" min="0" max="1400" step="10" value="480" />
             </div>
 
             <div class="form-row">
@@ -238,6 +256,14 @@
             </div>
 
             <div class="overlay-group">
+              <span class="ov-label">求解模式</span>
+              <div class="seg-group" id="solver-mode-group">
+                <button class="seg-btn active" data-solver="static" title="静力平衡模式：一阶拟静力 + 方向性切线阻尼，无惯性过冲、精准收敛">静力平衡</button>
+                <button class="seg-btn" data-solver="dynamic" title="全图瞬态动力模式：M·a + C·v + f_int = F_ext 隐式二阶积分 + 自适应子步，保留真实重力摆动与回弹">瞬态动力</button>
+              </div>
+            </div>
+
+            <div class="overlay-group">
               <span class="ov-label">破坏模式</span>
               <div class="seg-group" id="failure-mode-group">
                 <button class="seg-btn active" data-failure="elastic" title="默认：纯弹性无破坏，永不断裂，超 100% 时紫红高亮预警">无破坏(弹性)</button>
@@ -254,6 +280,7 @@
                 <button class="seg-btn active" data-scale="15">15×</button>
                 <button class="seg-btn" data-scale="30">30×</button>
               </div>
+              <button id="btn-cable-1x-hint" class="btn-hint-1x hidden" title="场景中存在大垂度松弛柔索，点击切换至 1× 观察真实弧长">建议切1×</button>
             </div>
 
             <div class="overlay-group overlay-checks">
