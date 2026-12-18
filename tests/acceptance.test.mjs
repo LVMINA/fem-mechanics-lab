@@ -628,3 +628,168 @@ test('Feature 11: V2 CAD Tools (Ghost Blueprint Stamp + Auto-Weld, Interactive A
 
   console.log('\n[Feature 11 - CAD Ghost Stamp, Interactive Axis Mirror, Two-Point Arc & BMD Verified]');
 });
+
+test('Feature 12: Continuous Parabolic Cable Constitutive Law (Vertical Straightness, Slack-to-100kN Smooth Curve, Zero Path Drift)', () => {
+  const backend = new FrameFemBackend();
+
+  // --- Verification 1: Vertical hanger under low tension stays strictly straight with ZERO lateral bow ---
+  const vertBp = {
+    experimentType: 'bridge',
+    nodes: [
+      { id: 'N1', x: 0, y: 6, support: 'pin' },
+      { id: 'N2', x: 0, y: 0, support: 'none' },
+    ],
+    members: [
+      { id: 'H1', n1: 'N1', n2: 'N2', materialId: 'cable-steel', sizeMm: 36, slackPct: 0, prestressPct: 0 },
+    ],
+    config: { loadForceKn: 0.5, loadX: 0, includeSelfWeight: true, solverMode: 'static', failureMode: 'elastic' },
+  };
+  backend.initialize(vertBp);
+  const vertSt = runUntil(backend, 1.5);
+  const h1 = vertSt.members[0];
+  const n2Vert = vertSt.nodes[1];
+  assert.equal(h1.catenaryActive, false, 'Vertical hanger must fall back to bilinear straight model');
+  assert.equal(h1.catenarySag, 0, 'Vertical hanger must have strictly 0 lateral sag');
+  assert.ok(Math.abs(n2Vert.ux) < 1e-9, `Vertical hanger must have zero horizontal sway, got ${n2Vert.ux}`);
+  assert.ok(h1.axialForce > 100, `Vertical hanger should carry real low self-weight/load tension, got ${h1.axialForce} N`);
+
+  // --- Verification 2: Horizontal & Inclined single cable pulled smoothly from slack across stretch=0 to >= 100 kN ---
+  const sweepCases = [
+    { label: 'Horizontal 10m', x2: 10.0, y2: 0.0 },
+    { label: 'Inclined 30deg 10m', x2: 8.660254, y2: 5.0 },
+  ];
+  const deltas = [
+    -0.50, -0.30, -0.15, -0.05, -0.01, -0.002, -0.0005, -0.0001,
+    0.0,
+    0.0001, 0.0005, 0.001, 0.002, 0.003, 0.005, 0.008,
+  ];
+  const sweepSummaries = [];
+
+  for (const sc of sweepCases) {
+    const bp = {
+      experimentType: 'bridge',
+      nodes: [
+        { id: 'N1', x: 0, y: 0, support: 'pin' },
+        { id: 'N2', x: sc.x2, y: sc.y2, support: 'pin' },
+      ],
+      members: [
+        { id: 'C1', n1: 'N1', n2: 'N2', materialId: 'cable-steel', sizeMm: 36, slackPct: 0, prestressPct: 0 },
+      ],
+      config: { loadForceKn: 0, includeSelfWeight: true, solverMode: 'static', failureMode: 'elastic' },
+    };
+    backend.initialize(bp);
+    const el = backend.members[0];
+    const ka = (el.E * el.area) / el.Lrest;
+    const c = sc.x2 / 10.0;
+
+    let prevT = -1;
+    let prevSag = Infinity;
+    let sagBeforeZero = 0;
+    let sagAfterZero = 0;
+    let tBeforeZero = 0;
+    let tAfterZero = 0;
+    let maxCompatResidual = 0;
+    let maxTangentErr = 0;
+    let finalT = 0;
+    let finalSag = 0;
+
+    for (const delta of deltas) {
+      const Lcurr = el.Lrest + delta;
+      const ev = backend._evaluateCableElastic(el, Lcurr, c, delta, ka);
+      assert.equal(ev.catenaryActive, true, `${sc.label} at delta=${delta} should be in parabolic regime`);
+      assert.ok(ev.T > prevT, `${sc.label} T(delta) must be strictly monotonically increasing (${ev.T} <= ${prevT} at delta=${delta})`);
+      assert.ok(ev.sag < prevSag, `${sc.label} sag(delta) must be strictly monotonically decreasing (${ev.sag} >= ${prevSag} at delta=${delta})`);
+
+      // Verify exact closed-form parabolic compatibility residual: (Lrest/EA)*T - C/T^2 - delta == 0
+      const compatRes = Math.abs(ev.T / ka - ev.C / (ev.T * ev.T) - delta);
+      if (compatRes > maxCompatResidual) maxCompatResidual = compatRes;
+
+      // Verify exact analytic Ernst tangent dT/d(delta) against central finite difference
+      const hFd = 1e-7;
+      const evPlus = backend._evaluateCableElastic(el, Lcurr + hFd, c, delta + hFd, ka);
+      const evMinus = backend._evaluateCableElastic(el, Lcurr - hFd, c, delta - hFd, ka);
+      const kFd = (evPlus.T - evMinus.T) / (2 * hFd);
+      const relTanErr = Math.abs(ev.kTan - kFd) / Math.max(1, kFd);
+      if (relTanErr > maxTangentErr) maxTangentErr = relTanErr;
+
+      if (delta === -0.0001) {
+        sagBeforeZero = ev.sag;
+        tBeforeZero = ev.T;
+      } else if (delta === 0.0001) {
+        sagAfterZero = ev.sag;
+        tAfterZero = ev.T;
+      }
+      prevT = ev.T;
+      prevSag = ev.sag;
+      finalT = ev.T;
+      finalSag = ev.sag;
+    }
+
+    assert.ok(finalT >= 100e3, `${sc.label} sweep must reach >= 100 kN, got ${(finalT / 1000).toFixed(1)} kN`);
+    assert.ok(maxCompatResidual < 1e-11, `${sc.label} parabolic compatibility residual too large: ${maxCompatResidual}`);
+    assert.ok(maxTangentErr < 1e-5, `${sc.label} Ernst analytic tangent FD error too large: ${maxTangentErr}`);
+
+    // Confirm C1 smoothness (zero jump AND zero derivative kink) strictly across stretch = 0
+    const eps0 = 1e-6;
+    const evL = backend._evaluateCableElastic(el, el.Lrest - eps0, c, -eps0, ka);
+    const ev0 = backend._evaluateCableElastic(el, el.Lrest, c, 0, ka);
+    const evR = backend._evaluateCableElastic(el, el.Lrest + eps0, c, eps0, ka);
+    const slopeL = (ev0.sag - evL.sag) / eps0;
+    const slopeR = (evR.sag - ev0.sag) / eps0;
+    const slopeJumpRel = Math.abs(slopeR - slopeL) / Math.max(1e-6, Math.abs(slopeR));
+    const microGapMm = Math.abs(evL.sag - evR.sag) * 1000;
+    assert.ok(
+      slopeJumpRel < 1e-3 && microGapMm < 0.1,
+      `${sc.label} must be C1 smooth across stretch=0 (slopeJumpRel=${slopeJumpRel}, microGapMm=${microGapMm})`
+    );
+
+    // Confirm extreme collapse fallback (-delta/Lrest >= 0.35 -> T = 0, slack)
+    const evCollapse = backend._evaluateCableElastic(el, el.Lrest * 0.65, c, -0.35 * el.Lrest, ka);
+    assert.equal(evCollapse.T, 0, 'Extreme large-sag collapse must fall back smoothly to 0 tension');
+    assert.equal(evCollapse.isSlackFallback, true);
+
+    sweepSummaries.push(
+      `  ${sc.label}: T(-0.5m->+8mm) ${(backend._evaluateCableElastic(el, el.Lrest - 0.5, c, -0.5, ka).T / 1000).toFixed(2)} -> ${(finalT / 1000).toFixed(1)} kN, ` +
+        `f⊥ ${(backend._evaluateCableElastic(el, el.Lrest - 0.5, c, -0.5, ka).sag * 1000).toFixed(0)} -> ${(finalSag * 1000).toFixed(1)} mm, ` +
+        `C1@0 slopeDiff=${slopeJumpRel.toExponential(1)} (T0=${(ev0.T / 1000).toFixed(2)} kN, f0=${(ev0.sag * 1000).toFixed(1)} mm), ` +
+        `res=${maxCompatResidual.toExponential(1)}, tanErr=${maxTangentErr.toExponential(1)}`
+    );
+  }
+
+  // --- Verification 3: Cyclic load -> unload -> reload -> unload confirms ZERO path drift ---
+  const cycBp = createBridgeCableStayedBlueprint();
+  backend.initialize(cycBp, { loadX: 2.5, loadForceKn: 100, includeSelfWeight: true, solverMode: 'static', failureMode: 'elastic' });
+  const stLoad1 = runUntil(backend, 2.5);
+  const m10Ref = stLoad1.members.find((m) => m.id === 'M10');
+  const m13Ref = stLoad1.members.find((m) => m.id === 'M13');
+  const n2Ref = stLoad1.nodes.find((n) => n.id === 'N2');
+
+  // Heavy load -> drop to 0 kN -> heavy load again -> return to exact 100 kN
+  backend.updateRuntimeConfig({ loadForceKn: 480 });
+  runUntil(backend, 2.5);
+  backend.updateRuntimeConfig({ loadForceKn: 0 });
+  runUntil(backend, 2.5);
+  backend.updateRuntimeConfig({ loadForceKn: 480 });
+  runUntil(backend, 2.5);
+  backend.updateRuntimeConfig({ loadForceKn: 100 });
+  const stLoadReturn = runUntil(backend, 3.0);
+
+  const m10Ret = stLoadReturn.members.find((m) => m.id === 'M10');
+  const m13Ret = stLoadReturn.members.find((m) => m.id === 'M13');
+  const n2Ret = stLoadReturn.nodes.find((n) => n.id === 'N2');
+
+  const driftU = Math.hypot(n2Ret.ux - n2Ref.ux, n2Ret.uy - n2Ref.uy);
+  const driftN10 = Math.abs(m10Ret.axialForce - m10Ref.axialForce);
+  const driftN13 = Math.abs(m13Ret.axialForce - m13Ref.axialForce);
+  const driftSag13 = Math.abs(m13Ret.catenarySag - m13Ref.catenarySag);
+
+  assert.ok(driftU < 5e-5, `Cyclic loading caused node position drift: ${driftU} m`);
+  assert.ok(driftN10 < 20, `Cyclic loading caused M10 force drift: ${driftN10} N`);
+  assert.ok(driftN13 < 20, `Cyclic loading caused M13 force drift: ${driftN13} N`);
+  assert.ok(driftSag13 < 1e-4, `Cyclic loading caused M13 sag drift: ${driftSag13} m`);
+
+  console.log('\n[Feature 12 - Closed-Form Parabolic Cable Verified]');
+  console.log(`  Vertical hanger: catenaryActive=${h1.catenaryActive}, f⊥=${h1.catenarySag} m, ux=${n2Vert.ux.toExponential(1)} m, N=${(h1.axialForce / 1000).toFixed(3)} kN`);
+  for (const line of sweepSummaries) console.log(line);
+  console.log(`  Cyclic load/unload (100->480->0->480->100 kN): driftU=${(driftU * 1000).toFixed(5)} mm, driftN(M10/M13)=${driftN10.toFixed(3)}/${driftN13.toFixed(3)} N, driftSag=${(driftSag13 * 1000).toFixed(5)} mm`);
+});

@@ -1522,6 +1522,62 @@ const BUCKLING_K_EFF = 0.85;
 const FRACTURED_STIFFNESS_RATIO = 1e-5;
 const SLACK_STIFFNESS_RATIO = 1e-6;
 
+// Closed-form parabolic cable activation & extreme-collapse fallback thresholds
+const CABLE_COS_FALLBACK_LOW = 0.02;   // <= 1.15 deg from vertical -> pure vertical hanger fallback
+const CABLE_COS_FALLBACK_HIGH = 0.08;  // >= 4.59 deg from vertical -> full parabolic catenary
+const CABLE_WEIGHT_EPS = 0.01;         // N: minimum transverse self-weight threshold
+const CABLE_SLACK_FALLBACK_S1 = 0.18;  // moderate sag limit (r ~ 0.26)
+const CABLE_SLACK_FALLBACK_S2 = 0.32;  // extreme slack collapse fallback complete
+
+function smoothstep01(t) {
+  if (t <= 0) return 0;
+  if (t >= 1) return 1;
+  return t * t * (3 - 2 * t);
+}
+
+function smoothstep01Deriv(t) {
+  if (t <= 0 || t >= 1) return 0;
+  return 6 * t * (1 - t);
+}
+
+/**
+ * Exact dimensionless root finder for the closed-form elastic parabolic cable compatibility equation:
+ *   x - 1/x^2 = d,  x > 0
+ * where T = x * T0, T0 = (ka * W_perp^2 * L_rest / 24)^(1/3), d = ka * delta / T0.
+ * Strictly monotonic (h'(x) = 1 + 2/x^3 > 1), globally bracketed Newton-Raphson -> machine precision in ~4 iters.
+ */
+function solveDimensionlessParabolicCable(d) {
+  let xLo;
+  let xHi;
+  let x;
+  if (d >= 0) {
+    xLo = Math.max(1.0, d);
+    xHi = d + 1.0;
+    x = d > 2.0 ? d + 1.0 / (d * d) : 1.0 + d / 3.0;
+  } else {
+    const m = -d;
+    xLo = 1.0 / Math.sqrt(m + 1.0);
+    xHi = Math.min(1.0, 1.0 / Math.sqrt(m));
+    x = 1.0 / Math.sqrt(m + xLo);
+  }
+  x = Math.max(xLo, Math.min(xHi, x));
+
+  for (let iter = 0; iter < 18; iter++) {
+    const invX2 = 1.0 / (x * x);
+    const hx = x - invX2 - d;
+    if (Math.abs(hx) <= 1e-13 * (1.0 + Math.abs(d) + x)) break;
+    if (hx < 0) xLo = x;
+    else xHi = x;
+    const dhx = 1.0 + (2.0 * invX2) / x;
+    let xNext = x - hx / dhx;
+    if (!Number.isFinite(xNext) || xNext <= xLo || xNext >= xHi) {
+      xNext = 0.5 * (xLo + xHi);
+    }
+    x = xNext;
+  }
+  return x;
+}
+
 // Generalized-alpha parameters (Chung & Hulbert, 1993) with spectral radius rho_inf = 0.55
 // Provides textbook 2nd-order accuracy with clean high-frequency axial dissipation (no beta_K impulse!)
 const RHO_INF = 0.55;
@@ -1767,7 +1823,7 @@ class FrameFemBackend extends SimulationBackend {
         behavior: mat.behavior,
         bucklingLoad,
         // Committed nonlinear state
-        status: isCable && Lrest > L0 + 1e-6 ? 'slack' : 'intact',
+        status: isCable && Lrest > L0 + 1e-6 && this.config.includeSelfWeight === false ? 'slack' : 'intact',
         hasYielded: false,
         activePlastic: false,
         damage: 0,
@@ -1793,8 +1849,31 @@ class FrameFemBackend extends SimulationBackend {
         axialUtilization: 0,
         bendingUtilization: 0,
         bendingContributionPct: 0,
+        catenarySag: 0,
+        tautness: isCable ? 0 : 1,
+        ernstRatio: 1,
+        catenaryActive: false,
+        kAxialTan: (mat.youngsModulus * sec.area) / Lrest,
         warning: false,
       });
+    }
+
+    // Initialize continuous cable sag/tautness on frame 0 so there is zero pop on first render
+    for (const el of this.members) {
+      if (!el.tensionOnly) continue;
+      const n1 = this.nodes[el.i1];
+      const n2 = this.nodes[el.i2];
+      const c0 = (n2.x0 - n1.x0) / Math.max(1e-4, el.L0);
+      const ka0 = (el.E * el.area) / el.Lrest;
+      const eval0 = this._evaluateCableElastic(el, el.L0, c0, el.L0 - el.Lrest, ka0);
+      el.catenarySag = eval0.sag;
+      el.tautness = eval0.tautness;
+      el.ernstRatio = eval0.ernstRatio;
+      el.catenaryActive = eval0.catenaryActive;
+      el.kAxialTan = eval0.kTan;
+      if (eval0.isSlackFallback) {
+        el.status = 'slack';
+      }
     }
 
     // Constrain unused rotational DOFs & ensure tiny safety floor only for completely orphan nodes
@@ -2064,11 +2143,9 @@ class FrameFemBackend extends SimulationBackend {
       const s = dy / L;
 
       const ka = (el.E * el.area) / el.L0;
-      // For cables: only add axial damping when actually taut (or tiny fraction when slack)
+      // For cables: scale axial damping by actual Ernst tangent stiffness (E_eq*A/L), never raw steel EA/L when sagging!
       const cAxial = el.tensionOnly
-        ? el.status === 'slack'
-          ? 0
-          : ka * tauAxial * 0.45
+        ? Math.max(0, el.kAxialTan || 0) * tauAxial * 0.45
         : ka * tauAxial;
 
       // Transverse damping strictly reflects real transverse stiffness (bending for beams, geometric tension for cables)
@@ -3054,9 +3131,155 @@ class FrameFemBackend extends SimulationBackend {
     return [0, th2Bar - M2 / (b22 * kb)];
   }
 
+  /**
+   * Closed-form path-independent elastic constitutive evaluator for tension-only cables/ropes.
+   *
+   * Solves the exact elastic parabolic compatibility equation:
+   *   (L_rest / (E*A)) * T - ((w * L_rest * cos(theta))^2 * L_rest) / (24 * T^2) = delta
+   * together with its exact analytic Ernst tangent dT/ddelta = E_eq*A/L_rest and dT/d(cosTheta).
+   *
+   * Explicit degenerate fallback rules:
+   * 1. Self-weight OFF (`includeSelfWeight === false`) OR vertical hanger (cos(theta) <= 0.02)
+   *    OR negligible transverse self-weight (W_perp <= 0.01 N) -> exact 20-micron C1 bilinear slack fallback.
+   * 2. Extreme large-sag collapse (-delta / L_rest > 0.18..0.32) -> smooth C1 monotonic fade to 0 tension
+   *    (matching bilinear slack branch) while smoothly handing normal sag f_perp to geometric arc-length sag.
+   */
+  _evaluateCableElastic(el, L, c, stretch, ka) {
+    const includeSelfWeight = this.config.includeSelfWeight !== false;
+    const Lrest = el.Lrest;
+    const cosTheta = Math.abs(c);
+    const w = includeSelfWeight ? el.density * el.area * GRAVITY : 0;
+    const Wtotal = w * Lrest;
+    const Wperp = Wtotal * cosTheta;
+    const Nty = el.yieldTension * el.area;
+    const Tref = Math.max(0.01 * Nty, 2.5 * Wtotal, 200);
+    const epsSmooth = 2e-5; // 20-micron C1 bilinear fallback transition
+
+    // Smooth orientation gate: 0 for vertical hangers (<=1.15 deg), 1 for inclined/horizontal (>=4.59 deg)
+    const uCos = (cosTheta - CABLE_COS_FALLBACK_LOW) / (CABLE_COS_FALLBACK_HIGH - CABLE_COS_FALLBACK_LOW);
+    const alphaCos = smoothstep01(uCos);
+    const dAlphaCosDCos =
+      smoothstep01Deriv(uCos) / (CABLE_COS_FALLBACK_HIGH - CABLE_COS_FALLBACK_LOW);
+
+    // Smooth weight gate (strictly 0 when self-weight OFF or W_perp <= eps)
+    const uW = (Wperp - CABLE_WEIGHT_EPS) / (0.20 - CABLE_WEIGHT_EPS);
+    const alphaWGate = includeSelfWeight ? smoothstep01(uW) : 0;
+    const dAlphaWGateDCos =
+      includeSelfWeight && Wtotal > 0 ? (smoothstep01Deriv(uW) / (0.20 - CABLE_WEIGHT_EPS)) * Wtotal : 0;
+
+    const alphaW = alphaCos * alphaWGate;
+    const dAlphaWDCos = dAlphaCosDCos * alphaWGate + alphaCos * dAlphaWGateDCos;
+
+    // 1. Always evaluate clean 20-micron C1 bilinear fallback (needed when alphaW < 1)
+    let Tbilin = 0;
+    let kBilin = SLACK_STIFFNESS_RATIO * ka;
+    let isBilinSlack = false;
+    if (stretch <= 0) {
+      Tbilin = 0;
+      kBilin = SLACK_STIFFNESS_RATIO * ka;
+      isBilinSlack = true;
+    } else if (stretch < epsSmooth) {
+      const frac = stretch / epsSmooth;
+      Tbilin = 0.5 * ka * stretch * frac;
+      kBilin = Math.max(SLACK_STIFFNESS_RATIO, frac) * ka;
+    } else {
+      Tbilin = ka * (stretch - 0.5 * epsSmooth);
+      kBilin = ka;
+    }
+
+    const LrestEff = Lrest + el.uPlastic;
+    const excessGeom = Math.max(0, LrestEff - L);
+    const fGeoRaw = excessGeom > 0 ? Math.sqrt((3 * Math.max(0.02, L) * excessGeom) / 8) : 0;
+    const fGeoCapped = Math.min(0.45 * Lrest, fGeoRaw);
+    // Vertical hangers (alphaCos === 0) stay strictly straight with ZERO lateral sag!
+    const fFallback = alphaCos * fGeoCapped;
+
+    // Fast path: pure fallback (self-weight OFF, vertical hanger, or W_perp <= eps)
+    if (alphaW <= 0) {
+      return {
+        T: Tbilin,
+        kTan: kBilin,
+        dTdCos: 0,
+        sag: fFallback,
+        tautness: Tbilin > 0 ? smoothstep01(Tbilin / Tref) : 0,
+        ernstRatio: isBilinSlack ? 0 : kBilin / ka,
+        catenaryActive: false,
+        isSlackFallback: isBilinSlack,
+        C: 0,
+        Wperp: 0,
+        Tref,
+      };
+    }
+
+    // 2. Closed-form elastic parabolic compatibility equation:
+    //    T / ka - C / T^2 = stretch,  where C = (W_perp^2 * L_rest) / 24
+    const C = (Wperp * Wperp * Lrest) / 24;
+    const T0 = Math.cbrt(ka * C);
+    const d = (ka * stretch) / T0;
+    const x = solveDimensionlessParabolicCable(d);
+    const Tcat = x * T0;
+
+    // Exact analytic Ernst tangent: dT_cat / d(stretch) = ka / (1 + 2 / x^3) = E_eq * A / L_rest
+    const x3 = x * x * x;
+    const ernstRatio = 1.0 / (1.0 + 2.0 / x3);
+    const kCatTan = ka * ernstRatio;
+    // Exact analytic angle sensitivity: dT_cat / d(cosTheta) = 2 * T_cat / (cosTheta * (x^3 + 2))
+    const dTcatDCos = (2.0 * Tcat) / (Math.max(1e-6, cosTheta) * (x3 + 2.0));
+
+    // Exact normal parabolic sag: f_perp = (w * L_rest * cos(theta) * L_curr) / (8 * T)
+    const fPar = (Wperp * L) / (8.0 * Tcat);
+
+    // 3. Extreme large-sag collapse fallback (monotonic C1 fade beta: 1 -> 0 over s_slack in [0.18, 0.32])
+    const sSlack = -stretch / Lrest;
+    let beta = 1.0;
+    let dBetaDDelta = 0.0;
+    if (sSlack >= CABLE_SLACK_FALLBACK_S2) {
+      beta = 0.0;
+      dBetaDDelta = 0.0;
+    } else if (sSlack > CABLE_SLACK_FALLBACK_S1) {
+      const uS = (sSlack - CABLE_SLACK_FALLBACK_S1) / (CABLE_SLACK_FALLBACK_S2 - CABLE_SLACK_FALLBACK_S1);
+      beta = 1.0 - smoothstep01(uS);
+      // d(beta)/d(delta) = (-d(beta)/ds) / L_rest >= 0 (preserves strict monotonicity dT/ddelta >= 0!)
+      const dBetaDs = -smoothstep01Deriv(uS) / (CABLE_SLACK_FALLBACK_S2 - CABLE_SLACK_FALLBACK_S1);
+      dBetaDDelta = -dBetaDs / Lrest;
+    }
+
+    const Tpar = beta * Tcat;
+    const kParTan = Math.max(SLACK_STIFFNESS_RATIO * ka, beta * kCatTan + dBetaDDelta * Tcat);
+    const dTparDCos = beta * dTcatDCos;
+    const fParBlend = Math.min(0.45 * Lrest, beta * fPar + (1.0 - beta) * fGeoCapped);
+
+    // 4. Combine with fallback smoothly across the narrow 1.15..4.59 deg vertical transition band
+    const T = alphaW * Tpar + (1.0 - alphaW) * Tbilin;
+    const kTan = Math.max(SLACK_STIFFNESS_RATIO * ka, alphaW * kParTan + (1.0 - alphaW) * kBilin);
+    const dTdCos = alphaW * dTparDCos + dAlphaWDCos * (Tpar - Tbilin);
+    const sag = alphaW * fParBlend + (1.0 - alphaW) * fFallback;
+    const isSlackFallback = beta <= 0 && isBilinSlack;
+
+    return {
+      T,
+      kTan,
+      dTdCos,
+      sag,
+      tautness: T > 0 ? smoothstep01(T / Tref) : 0,
+      ernstRatio: beta > 0 ? alphaW * beta * ernstRatio + (1.0 - alphaW) * (kBilin / ka) : 0,
+      catenaryActive: beta > 0,
+      isSlackFallback,
+      C,
+      Wperp,
+      Tref,
+    };
+  }
+
   _assembleCableElement(el, b1, b2, c, s, L, uBar, ka, currentPhi, K, fInt, nDof, commit) {
     let N = 0;
     let kAxialTan = SLACK_STIFFNESS_RATIO * ka;
+    let dTdCos = 0;
+    let sagOut = 0;
+    let tautnessOut = 0;
+    let ernstRatioOut = 0;
+    let catenaryActiveOut = false;
+
     let nextStatus = el.status;
     let nextHasYielded = el.hasYielded;
     let nextActivePlastic = false;
@@ -3072,38 +3295,53 @@ class FrameFemBackend extends SimulationBackend {
       N = 0;
       kAxialTan = SLACK_STIFFNESS_RATIO * ka;
       utilization = 1.0;
+      sagOut = 0;
+      tautnessOut = 0;
+      ernstRatioOut = 0;
     } else {
       const stretch = uBar - el.uPlastic;
-      const epsSmooth = 2e-5; // 20-micron C1 slack-to-taut transition prevents Newton corner ping-pong
-      if (stretch <= 0) {
+      const ev = this._evaluateCableElastic(el, L, c, stretch, ka);
+
+      if (ev.isSlackFallback) {
         N = 0;
         kAxialTan = SLACK_STIFFNESS_RATIO * ka;
+        dTdCos = 0;
+        sagOut = ev.sag;
+        tautnessOut = 0;
+        ernstRatioOut = 0;
+        catenaryActiveOut = false;
         nextStatus = 'slack';
         utilization = 0;
-      } else if (stretch < epsSmooth) {
-        const frac = stretch / epsSmooth;
-        N = 0.5 * ka * stretch * frac;
-        kAxialTan = Math.max(SLACK_STIFFNESS_RATIO, frac) * ka;
-        utilization = N / Nty;
-        nextStatus = 'intact';
       } else {
-        const effStretch = stretch - 0.5 * epsSmooth;
-        const Ntr = ka * effStretch;
+        const Ntr = ev.T;
         const etaTrial = Ntr / Nty;
         const hardeningCap = 1.0 + el.hardeningRatio * el.cumPlasticRatio;
 
         if (this.failureMode === 'elastic' || etaTrial <= hardeningCap) {
           N = Ntr;
-          kAxialTan = ka;
+          kAxialTan = ev.kTan;
+          dTdCos = ev.dTdCos;
+          sagOut = ev.sag;
+          tautnessOut = ev.tautness;
+          ernstRatioOut = ev.ernstRatio;
+          catenaryActiveOut = ev.catenaryActive;
           utilization = etaTrial;
           nextStatus = 'intact';
         } else {
+          // Plastic tensile yielding (at yield tension T >> T0, sag term is tiny but kept exact for path consistency)
           const dPlastic = (etaTrial - hardeningCap) / (1.0 + el.hardeningRatio);
           const targetEta = hardeningCap + el.hardeningRatio * dPlastic;
           N = Nty * targetEta;
-          nextUPlastic = uBar - 0.5 * epsSmooth - N / ka;
+          const sagCompat = ev.catenaryActive && N > 1 ? ev.C / (N * N) : 0;
+          const epsCompat = ev.catenaryActive ? 0 : 1e-5;
+          nextUPlastic = uBar - epsCompat - N / ka + sagCompat;
           nextCumPlastic = el.cumPlasticRatio + dPlastic;
-          kAxialTan = Math.max(0.03, el.hardeningRatio) * ka;
+          kAxialTan = Math.max(0.03, el.hardeningRatio) * ev.kTan;
+          dTdCos = 0;
+          sagOut = ev.catenaryActive && N > 1 ? Math.min(0.45 * el.Lrest, (ev.Wperp * L) / (8.0 * N)) : 0;
+          tautnessOut = smoothstep01(N / ev.Tref);
+          ernstRatioOut = ev.ernstRatio;
+          catenaryActiveOut = ev.catenaryActive;
 
           const plasticCap = Math.max(0.25, el.fractureDuctility - 1.0);
           nextDamage = Math.min(0.99, nextCumPlastic / plasticCap);
@@ -3130,11 +3368,17 @@ class FrameFemBackend extends SimulationBackend {
 
     if (K) {
       const gCoeff = N > 0 ? N / L : Math.max(1e-2, SLACK_STIFFNESS_RATIO * ka);
+      // Exact analytic cross-coupling from d(|c|)/du = sgn(c)*(s/L)*z -> quadratic Newton convergence!
+      const sgnC = c >= 0 ? 1 : -1;
+      const kAz = dTdCos !== 0 ? dTdCos * sgnC * (s / L) : 0;
       for (let p = 0; p < 4; p++) {
         const dp = dofT[p];
         const rowOffset = dp * nDof;
         for (let q = 0; q < 4; q++) {
-          K[rowOffset + dofT[q]] += kAxialTan * aVec[p] * aVec[q] + gCoeff * zVec[p] * zVec[q];
+          K[rowOffset + dofT[q]] +=
+            kAxialTan * aVec[p] * aVec[q] +
+            gCoeff * zVec[p] * zVec[q] +
+            kAz * aVec[p] * zVec[q];
         }
       }
     }
@@ -3163,6 +3407,11 @@ class FrameFemBackend extends SimulationBackend {
       el.bendingUtilization = 0;
       el.bendingContributionPct = 0;
       el.utilization = utilization;
+      el.catenarySag = sagOut;
+      el.tautness = tautnessOut;
+      el.ernstRatio = ernstRatioOut;
+      el.catenaryActive = catenaryActiveOut;
+      el.kAxialTan = kAxialTan;
       el.warning = el.status !== 'fractured' && (utilization >= 0.85 || nextActivePlastic);
 
       if (prevStatus !== el.status && (el.status === 'yielding' || el.status === 'fractured')) {
@@ -3233,7 +3482,7 @@ class FrameFemBackend extends SimulationBackend {
       else if (el.status === 'buckled') buckledCount++;
       else if (el.status === 'fractured') fracturedCount++;
 
-      if (el.tensionOnly && (el.slackPct > 0 || el.status === 'slack')) {
+      if (el.tensionOnly && (el.slackPct > 0 || el.status === 'slack' || el.catenarySag > el.Lrest * 0.02)) {
         hasLargeSagCable = true;
       }
 
@@ -3275,6 +3524,10 @@ class FrameFemBackend extends SimulationBackend {
         axialUtilization: el.axialUtilization,
         bendingUtilization: el.bendingUtilization,
         bendingContributionPct: el.bendingContributionPct,
+        catenarySag: el.catenarySag,
+        tautness: el.tautness,
+        ernstRatio: el.ernstRatio,
+        catenaryActive: el.catenaryActive,
         status: el.status,
         hasYielded: el.hasYielded,
         activePlastic: el.activePlastic,
@@ -5908,10 +6161,10 @@ class FemCanvasRenderer {
   }
 
   /**
-   * Flexible Tension-Only Cable / Rope renderer:
-   * - Slack (L < L0): draws a hanging parabolic catenary curve whose vertical sag follows
-   *   arc-length conservation f = sqrt(3 * L * (L0 - L) / 8), clearly showing rope slackness!
-   * - Taut (L >= L0): draws a taut braided tension cable colored by live FEM stress/utilization.
+   * Continuous Parabolic Tension-Only Cable / Rope renderer:
+   * - Uses exact normal sag f_perp = (w * L_rest * cos(theta) * L_curr) / (8 * T) seamlessly blended
+   *   with large-slack geometric sag (strictly 0 for vertical hangers; NO artificial 0.035*L floor, NO jump at stretch=0).
+   * - Smoothly cross-fades dashed slack overlay <-> solid braided tension cable by continuous tautness in [0, 1].
    */
   _drawCableMember(ctx, m, n1, n2, color, deformScale, isHovered, isSelected, showIds, showWarningGlow = true) {
     const w1 = this._nodeVisualPos(n1, deformScale);
@@ -5921,21 +6174,35 @@ class FemCanvasRenderer {
 
     const cableWidth = Math.max(2.4, Math.min(6.5, (m.sizeMm / 40) * 3.4));
     const isSlack = m.status === 'slack';
+    const tautness = Math.max(0, Math.min(1, m.tautness !== undefined ? m.tautness : isSlack ? 0 : 1));
 
-    // Compute world-space parabolic sag when cable is slack (L < L0)
+    // Exact chord-normal downward unit vector n_down = (sgn(c)*s, -|c|), orthogonal to chord (c, s)
+    const dx = w2.x - w1.x;
+    const dy = w2.y - w1.y;
+    const Lvis = Math.max(1e-4, Math.hypot(dx, dy));
+    const c = dx / Lvis;
+    const s = dy / Lvis;
+    const sgnC = c >= 0 ? 1 : -1;
+    const nxDown = sgnC * s;
+    const nyDown = -Math.abs(c);
+
+    // Exact physical normal sag f_perp (uses L_rest inside solver, zero artificial floor!)
     let sagWorld = 0;
-    if (isSlack) {
+    if (m.catenarySag !== undefined) {
+      sagWorld = Math.max(0, m.catenarySag);
+    } else if (isSlack) {
+      const Lrest = m.lengthRest ?? m.length0;
       const curL = Math.hypot(n2.x - n1.x, n2.y - n1.y);
-      const excess = Math.max(0, m.length0 - curL);
-      // True arc-length-conserving sag + gentle minimum visual droop when visibly unloaded/slack
-      const physSag = Math.sqrt((3 * Math.max(0.1, curL) * excess) / 8);
-      sagWorld = Math.min(m.length0 * 0.35, Math.max(m.length0 * 0.035, physSag * Math.sqrt(Math.max(1, deformScale * 0.5))));
+      const excess = Math.max(0, Lrest - curL);
+      const alphaCos = Math.abs(c) <= 0.02 ? 0 : 1;
+      sagWorld = alphaCos * Math.min(Lrest * 0.45, Math.sqrt((3 * Math.max(0.02, curL) * excess) / 8));
     }
 
-    const midWorldX = 0.5 * (w1.x + w2.x);
-    const midWorldY = 0.5 * (w1.y + w2.y) - sagWorld; // Gravity pulls slack rope downward (-y in world)
-    const ctrlWorldY = 0.5 * (w1.y + w2.y) - sagWorld * 2.0; // Quadratic Bezier control point so midpoint hits sagWorld
-    const ctrlScreen = this.worldToScreen(midWorldX, ctrlWorldY);
+    const midWorldX = 0.5 * (w1.x + w2.x) + nxDown * sagWorld;
+    const midWorldY = 0.5 * (w1.y + w2.y) + nyDown * sagWorld;
+    const ctrlWorldX = 0.5 * (w1.x + w2.x) + nxDown * sagWorld * 2.0;
+    const ctrlWorldY = 0.5 * (w1.y + w2.y) + nyDown * sagWorld * 2.0;
+    const ctrlScreen = this.worldToScreen(ctrlWorldX, ctrlWorldY);
     const midScreen = this.worldToScreen(midWorldX, midWorldY);
 
     ctx.save();
@@ -5944,7 +6211,7 @@ class FemCanvasRenderer {
     const traceCable = () => {
       ctx.beginPath();
       ctx.moveTo(p1.x, p1.y);
-      if (isSlack) {
+      if (sagWorld > 1e-4) {
         ctx.quadraticCurveTo(ctrlScreen.x, ctrlScreen.y, p2.x, p2.y);
       } else {
         ctx.lineTo(p2.x, p2.y);
@@ -5952,7 +6219,7 @@ class FemCanvasRenderer {
     };
 
     const pulse = 0.5 + 0.5 * Math.sin(this.animPhase * 2.4);
-    if (showWarningGlow && !isSlack && (m.warning || m.activePlastic)) {
+    if (showWarningGlow && tautness > 0.2 && (m.warning || m.activePlastic)) {
       ctx.strokeStyle = `rgba(251, 146, 60, ${(0.32 + 0.36 * pulse).toFixed(2)})`;
       ctx.lineWidth = cableWidth + 7 + 2.5 * pulse;
       traceCable();
@@ -5966,19 +6233,25 @@ class FemCanvasRenderer {
       ctx.stroke();
     }
 
-    // Main cable stroke
+    // Continuous solid-to-dashed cross-fade by tautness in [0, 1] (zero binary jump!)
     ctx.strokeStyle = color;
     ctx.lineWidth = cableWidth;
-    if (isSlack) {
-      ctx.setLineDash([5, 4]);
-    }
+    ctx.globalAlpha = 0.26 + 0.74 * tautness;
     traceCable();
     ctx.stroke();
-    ctx.setLineDash([]);
 
-    // Braided highlight strand for taut cables so player immediately distinguishes cables from steel beams
-    if (!isSlack) {
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.32)';
+    if (tautness < 0.98) {
+      ctx.globalAlpha = (1 - tautness) * 0.92;
+      ctx.setLineDash([5, 4]);
+      traceCable();
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    // Braided highlight strand smoothly fades in as tension builds
+    if (tautness > 0.04) {
+      ctx.globalAlpha = tautness * 0.34;
+      ctx.strokeStyle = '#ffffff';
       ctx.lineWidth = 1.1;
       ctx.setLineDash([3, 5]);
       traceCable();
@@ -5986,8 +6259,14 @@ class FemCanvasRenderer {
       ctx.setLineDash([]);
     }
 
+    ctx.globalAlpha = 1.0;
+
     if (showIds || isHovered || isSelected) {
-      const tag = isSlack ? `${m.id} 松弛(0kN)` : `${m.id} 索 ${(m.utilization * 100).toFixed(0)}%`;
+      const tag = isSlack
+        ? `${m.id} 松弛(0kN)`
+        : tautness < 0.75
+          ? `${m.id} 索 ${(m.axialForce / 1000).toFixed(1)}kN`
+          : `${m.id} 索 ${(m.utilization * 100).toFixed(0)}%`;
       ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
       const tw = ctx.measureText(tag).width + 8;
       ctx.fillStyle = 'rgba(11, 16, 23, 0.88)';
@@ -8012,8 +8291,9 @@ function renderInspectorHtml(frameState, target, viewMode) {
         <div class="kv"><span>名义轴向应力 σ_a</span><strong>${(m.axialStress / 1e6).toFixed(2)} MPa</strong></div>
         ${
           m.tensionOnly
-            ? `<div class="kv"><span>抗弯 / 抗压特性</span><strong>柔性单拉 (M=0, 受压即松弛)</strong></div>
-               <div class="kv"><span>松弛余长 / 预拉力</span><strong>+${m.slackPct || 0}% / ${m.prestressPct || 0}% Ty</strong></div>`
+            ? `<div class="kv"><span>抗弯 / 抗压特性</span><strong>柔性单拉 (M=0, ${m.catenaryActive ? '闭合抛物线悬链' : '双线性退化'})</strong></div>
+               <div class="kv"><span>松弛余长 / 预拉力</span><strong>+${m.slackPct || 0}% / ${m.prestressPct || 0}% Ty</strong></div>
+               <div class="kv"><span>法向垂度 f⊥ / E_eq/E</span><strong>${((m.catenarySag || 0) * 1000).toFixed(1)} mm / ${((m.ernstRatio || 0) * 100).toFixed(1)}%</strong></div>`
             : `
               <div class="kv"><span>端弯矩 M₁ / M₂</span><strong>${(m.moment1 / 1000).toFixed(2)} / ${(m.moment2 / 1000).toFixed(2)} kN·m</strong></div>
               <div class="kv"><span>构件最大弯矩 M_max</span><strong class="text-amber">${((m.maxMoment || 0) / 1000).toFixed(2)} kN·m</strong></div>
@@ -8024,7 +8304,7 @@ function renderInspectorHtml(frameState, target, viewMode) {
             `
         }
         <div class="kv"><span>综合强度利用率 η</span><strong class="${m.utilization >= 0.85 ? 'text-danger' : ''}">${(m.utilization * 100).toFixed(1)}%</strong></div>
-        <div class="kv"><span>当前长度 / 原长</span><strong>${m.length.toFixed(4)} / ${m.length0.toFixed(4)} m</strong></div>
+        <div class="kv"><span>当前弦长 / 真实原长</span><strong>${m.length.toFixed(4)} / ${(m.lengthRest ?? m.length0).toFixed(4)} m</strong></div>
       </div>
     `;
   }
@@ -8345,8 +8625,8 @@ function renderSettingsHtml(activeTab, settings) {
         <p>直接由约束自由度处的节点内力平衡算出。绿色竖向箭头为竖向反力 Ry，青色水平箭头为水平反力 Rx，用于直观验证静力平衡。</p>
       </div>
       <div class="wiki-entry">
-        <div class="wiki-entry-head"><i class="sw-slack"></i><span>虚垂弧（松弛缆绳 0 kN）</span></div>
-        <p>高强钢拉索与柔性尼龙绳索仅承受拉力（零抗压、零抗弯）。当两端距离小于原长时进入松弛态（Slack），轴力严格归零并按弧长守恒绘出自然下垂虚弧。</p>
+        <div class="wiki-entry-head"><i class="sw-slack"></i><span>连续悬垂弧（弹性抛物线缆绳）</span></div>
+        <p>高强钢拉索与柔性尼龙绳索仅承受拉力（零抗压、零抗弯）。勾选自重时按闭合弹性抛物线相容方程与解析 Ernst 切线刚度连续求解，垂度 f⊥ = w·L_rest·cosθ·L_curr / (8T) 与线型虚实随张力平滑过渡；关闭自重、垂直吊索或极端松弛塌缩时平滑退化至双线性松弛逻辑。</p>
       </div>
       <div class="wiki-entry">
         <div class="wiki-entry-head"><i class="sw" style="background:rgba(249,115,22,0.45);border:1.5px solid #f97316;"></i><span>弯矩包络面（BMD 受拉侧）</span></div>
