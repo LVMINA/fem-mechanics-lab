@@ -37,7 +37,7 @@ const { IndustrialDropHammerBackendStub } = __require("./solvers/continuumRoadma
 const { EXPERIMENT_STATIONS } = __require("./experiments/experimentTypes.js");
 const { PRESET_REGISTRY, getDefaultPreset, getPresetById } = __require("./experiments/presets.js");
 const { MATERIAL_LIST, getMaterial, computeSectionProps } = __require("./core/materials.js");
-const { BlueprintHistory, createEmptyBlueprint, deepClone } = __require("./core/blueprint.js");
+const { BlueprintHistory, createEmptyBlueprint, deepClone, extractSelectionSubgraph } = __require("./core/blueprint.js");
 const { captureRunSnapshot, computeComparisonDiff } = __require("./core/snapshot.js");
 const { getGradientCss } = __require("./ui/colormaps.js");
 const { FemCanvasRenderer } = __require("./ui/canvasRenderer.js");
@@ -74,10 +74,11 @@ class MechanicsLabApp {
     };
     this.activeSettingsTab = 'options';
 
-    // Selection & probing
+    // Selection & clipboard
     this.hoveredItem = null;
     this.selectedItem = null;
     this.selectedMemberIds = new Set();
+    this.clipboardSubgraph = null;
     this.editorPreview = null;
 
     // Default properties for newly created members
@@ -158,6 +159,7 @@ class MechanicsLabApp {
       onToast: (msg) => this._showToast(msg),
       onPreviewChange: (prev) => {
         this.editorPreview = prev;
+        if (this.editor) this._updateContextualTip();
       },
       onRenderRequest: () => {},
       onRequireEditMode: () => {
@@ -173,6 +175,11 @@ class MechanicsLabApp {
           this.selectedItem = result.select;
           this.selectedMemberIds =
             result.select?.type === 'member' ? new Set([result.select.id]) : new Set();
+        }
+        if (result && result.selectMembers) {
+          this.selectedMemberIds = new Set(result.selectMembers);
+          const first = result.selectMembers[0] || null;
+          this.selectedItem = first ? { type: 'member', id: first } : null;
         }
         if (result && result.toast) {
           this._showToast(result.toast);
@@ -341,6 +348,14 @@ class MechanicsLabApp {
 
     document.getElementById('chk-continuous').addEventListener('change', (e) => {
       this.editor.setContinuousChain(e.target.checked);
+    });
+
+    document.getElementById('btn-ghost-dup').addEventListener('click', () => {
+      this._triggerGhostDuplicate();
+    });
+
+    document.getElementById('btn-axis-mirror').addEventListener('click', () => {
+      this._triggerAxisMirror();
     });
 
     document.getElementById('btn-select-same-mat').addEventListener('click', () => {
@@ -654,6 +669,43 @@ class MechanicsLabApp {
       if (e.code === 'Space') {
         e.preventDefault();
         this._togglePlayPause();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') {
+        if (this.selectedMemberIds.size > 0) {
+          e.preventDefault();
+          this.clipboardSubgraph = extractSelectionSubgraph(this.blueprint, this.selectedMemberIds);
+          this._showToast(`已复制 ${this.selectedMemberIds.size} 根构件到剪贴板，按 Ctrl+V 呼出虚影印章`);
+        }
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') {
+        if (this.clipboardSubgraph) {
+          e.preventDefault();
+          this.editor.startGhostStamp(deepClone(this.clipboardSubgraph));
+          this._updateContextualTip();
+          this._showToast('已呼出蓝图虚影：H/V 翻转 · Q/E 旋转 · Shift+左键连续盖章');
+        }
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'd') {
+        e.preventDefault();
+        this._triggerGhostDuplicate();
+      } else if (this.editor.ghostStamp && e.key.toLowerCase() === 'h') {
+        e.preventDefault();
+        this.editor.transformGhost('flipH');
+      } else if (this.editor.ghostStamp && e.key.toLowerCase() === 'v') {
+        e.preventDefault();
+        this.editor.transformGhost('flipV');
+      } else if (this.editor.ghostStamp && e.key.toLowerCase() === 'q') {
+        e.preventDefault();
+        this.editor.transformGhost(e.shiftKey ? 'rotFineCCW' : 'rotCCW');
+      } else if (this.editor.ghostStamp && (e.key.toLowerCase() === 'e' || e.key.toLowerCase() === 'r')) {
+        e.preventDefault();
+        this.editor.transformGhost(e.shiftKey ? 'rotFineCW' : 'rotCW');
+      } else if (this.editor.arcState && (e.key === '[' || e.key === '-')) {
+        e.preventDefault();
+        this.editor.adjustArcSegments(-1);
+      } else if (this.editor.arcState && (e.key === ']' || e.key === '=' || e.key === '+')) {
+        e.preventDefault();
+        this.editor.adjustArcSegments(1);
+      } else if (e.key.toLowerCase() === 'm' && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        this._triggerAxisMirror();
       } else if (e.key === 's' || e.key === 'S') {
         this._singleStep();
       } else if (e.key === 'r' || e.key === 'R') {
@@ -682,6 +734,9 @@ class MechanicsLabApp {
       } else if (e.key === '6') {
         this.editor.setTool('joint');
         this._syncToolButtons();
+      } else if (e.key === '7') {
+        this.editor.setTool('arc');
+        this._syncToolButtons();
       } else if (e.key === 'Delete' || e.key === 'Backspace') {
         if (this.selectedMemberIds.size > 0 || this.selectedItem) {
           e.preventDefault();
@@ -689,7 +744,9 @@ class MechanicsLabApp {
         }
       } else if (e.key === 'Escape') {
         this._closeModal();
-        if (!this.editor.breakChain()) {
+        if (this.editor.cancelOverlayModes()) {
+          this._updateContextualTip();
+        } else if (!this.editor.breakChain()) {
           this.editor.setTool('select');
           this._syncToolButtons();
         }
@@ -968,6 +1025,39 @@ class MechanicsLabApp {
     this._updateScaleNotice();
   }
 
+  _triggerGhostDuplicate() {
+    const ids =
+      this.selectedMemberIds.size > 0
+        ? Array.from(this.selectedMemberIds)
+        : this.blueprint.members.map((m) => m.id);
+    if (ids.length === 0) {
+      this._showToast('请先选中或搭建构件后再使用虚影复制');
+      return;
+    }
+    const sub = extractSelectionSubgraph(this.blueprint, ids);
+    if (!sub) return;
+    this.clipboardSubgraph = deepClone(sub);
+    this.editor.startGhostStamp(sub);
+    this._updateContextualTip();
+    this._showToast(`虚影印章已生成 (${ids.length} 根)：H/V 翻转 · Q/E 旋转 · 左键落盘 · Shift+左键连续盖章`);
+  }
+
+  _triggerAxisMirror() {
+    const ids =
+      this.selectedMemberIds.size > 0
+        ? Array.from(this.selectedMemberIds)
+        : this.blueprint.members.map((m) => m.id);
+    if (ids.length === 0) {
+      this._showToast('请先选中或搭建半侧结构后再使用镜像复制');
+      return;
+    }
+    const sub = extractSelectionSubgraph(this.blueprint, ids);
+    if (!sub) return;
+    this.editor.startAxisMirror(sub);
+    this._updateContextualTip();
+    this._showToast('移动鼠标选择青色对称轴（磁吸节点/中点），左键确认对称落盘');
+  }
+
   _syncToolButtons() {
     document.querySelectorAll('#tool-grid .tool-btn').forEach((b) =>
       b.classList.toggle('active', b.dataset.tool === this.editor.tool)
@@ -975,17 +1065,30 @@ class MechanicsLabApp {
     document
       .getElementById('support-brush-bar')
       .classList.toggle('hidden', this.editor.tool !== 'support');
+    this._updateContextualTip();
+  }
 
+  _updateContextualTip() {
+    const tipEl = document.getElementById('canvas-tool-tip');
+    if (!tipEl) return;
+    if (this.editor.ghostStamp) {
+      tipEl.textContent = '虚影印章：H 水平翻转 · V 垂直翻转 · Q/E 旋转 90°（Shift+Q/E 15°）· 左键落盘自动焊点 · Shift+左键连续盖章 · Esc/右键取消';
+      return;
+    }
+    if (this.editor.axisMirror) {
+      tipEl.textContent = '轴对称镜像：移动鼠标定位青色对称轴（自动磁吸节点/网格/跨中）· 左键落盘自动焊合轴上节点 · Esc/右键取消';
+      return;
+    }
     const tips = {
-      select: '选择/框选：拖节点联动连杆 · 空白处左键框选 · Shift框选增选 · Alt框选减选 · Shift/Ctrl点多选 · Delete删 · 右键拖平移',
+      select: '选择/框选：拖节点联动连杆 · 空白处左键框选(Shift增/Alt减) · Ctrl+D 虚影复制 · M 对称轴镜像 · Delete删 · 右键拖平移',
       node: '添加节点：点空白放节点 · 点已有杆件可自动一分为二插节点 · 按住 Alt 临时关网格吸附',
       member: '连续连杆：左键 A→B→C 连续拉杆（磁吸已有节点）· 短按右键或 Esc 断开链条 · 右键拖动平移',
+      arc: '两点生弧：先点起点 A → 再点终点 B → 移动鼠标拉出向上拱或向下悬索弧度 · 按 [ / ] 增减分段数 · 左键生成',
       support: '布置支座：选择下方支座类型后点击节点应用/取消 · 建议桥梁一端用固定铰、一端用滑动支座',
       joint: '刚/铰节点：点击任意节点在「刚性焊接（传弯矩）」与「铰接销轴（空心圆 · M=0）」间切换，配合「弯矩 M」视图效果最直观',
       delete: '删除模式：点击任意构件或节点直接删除 · Ctrl+Z 随时撤销',
     };
-    const tipEl = document.getElementById('canvas-tool-tip');
-    if (tipEl) tipEl.textContent = tips[this.editor.tool] || tips.select;
+    tipEl.textContent = tips[this.editor.tool] || tips.select;
   }
 
   _syncMemberPropPanel() {
@@ -4856,6 +4959,208 @@ function mirrorBlueprintHorizontally(blueprint) {
 }
 
 /**
+ * Extract a portable subgraph from selected member IDs (implicitly carrying both endpoint nodes
+ * and all member/node attributes: material, size, deck, cable slack/prestress, support, jointType).
+ */
+function extractSelectionSubgraph(blueprint, memberIds) {
+  const idSet = new Set(memberIds || []);
+  const members = blueprint.members.filter((m) => idSet.has(m.id));
+  if (members.length === 0) return null;
+
+  const nodeIdSet = new Set();
+  for (const m of members) {
+    nodeIdSet.add(m.n1);
+    nodeIdSet.add(m.n2);
+  }
+  const rawNodes = blueprint.nodes.filter((n) => nodeIdSet.has(n.id));
+  if (rawNodes.length === 0) return null;
+
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (const n of rawNodes) {
+    if (n.x < minX) minX = n.x;
+    if (n.x > maxX) maxX = n.x;
+    if (n.y < minY) minY = n.y;
+    if (n.y > maxY) maxY = n.y;
+  }
+  // Anchor at bounding-box center snapped cleanly to 0.5m grid so grid placement feels crisp
+  const anchorX = Math.round(((minX + maxX) * 0.5) * 2) / 2;
+  const anchorY = Math.round(((minY + maxY) * 0.5) * 2) / 2;
+
+  const nodes = rawNodes.map((n) => ({
+    localId: n.id,
+    rx: n.x - anchorX,
+    ry: n.y - anchorY,
+    x: n.x,
+    y: n.y,
+    support: n.support || 'none',
+    jointType: n.jointType === 'hinge' ? 'hinge' : 'rigid',
+  }));
+
+  const mems = members.map((m) => ({
+    n1: m.n1,
+    n2: m.n2,
+    materialId: m.materialId || 'steel',
+    sizeMm: m.sizeMm || 85,
+    isDeck: Boolean(m.isDeck),
+    slackPct: m.slackPct || 0,
+    prestressPct: m.prestressPct || 0,
+  }));
+
+  return { anchorX, anchorY, nodes, members: mems };
+}
+
+/**
+ * Transform a Ghost Blueprint subgraph (H flip, V flip, rotation in degrees) placed at target world (tx, ty).
+ */
+function transformGhostSubgraph(subgraph, { tx, ty, flipH = false, flipV = false, rotDeg = 0 }) {
+  const rad = (rotDeg * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+
+  const worldNodes = subgraph.nodes.map((n) => {
+    const sx = flipH ? -n.rx : n.rx;
+    const sy = flipV ? -n.ry : n.ry;
+    const rx = sx * cos - sy * sin;
+    const ry = sx * sin + sy * cos;
+    return {
+      localId: n.localId,
+      x: Math.round((tx + rx) * 100) / 100,
+      y: Math.round((ty + ry) * 100) / 100,
+      support: n.support,
+      jointType: n.jointType,
+    };
+  });
+
+  return { nodes: worldNodes, members: subgraph.members };
+}
+
+/**
+ * Mirror a selection subgraph horizontally across a user-chosen vertical symmetry axis x = axisX.
+ */
+function mirrorSubgraphAcrossAxisX(subgraph, axisX, experimentType = 'bridge') {
+  const worldNodes = subgraph.nodes.map((n) => {
+    const mx = Math.round((2 * axisX - n.x) * 100) / 100;
+    const isOnAxis = Math.abs(n.x - axisX) <= 0.08;
+    const mirroredSupport =
+      !isOnAxis && experimentType === 'bridge' && n.support === 'pin' ? 'roller' : n.support;
+    return {
+      localId: n.localId,
+      x: mx,
+      y: n.y,
+      support: mirroredSupport,
+      jointType: n.jointType,
+    };
+  });
+  return { nodes: worldNodes, members: subgraph.members };
+}
+
+/**
+ * Generate a smooth parabolic Two-Point Arc (upward arch when rise > 0, hanging cable when rise < 0).
+ */
+function buildTwoPointArcSubgraph(p1, p2, rise, segments, defaults) {
+  const segCount = Math.max(2, Math.min(16, Math.round(segments || 6)));
+  const dx = p2.x - p1.x;
+  const dy = p2.y - p1.y;
+  const L = Math.max(1e-4, Math.hypot(dx, dy));
+  // Upward normal (-dy/L, dx/L) flipped if p2 is left of p1 so positive rise always bows UP (+y)
+  const sign = dx >= 0 ? 1 : -1;
+  const nx = (-dy / L) * sign;
+  const ny = (dx / L) * sign;
+
+  const nodes = [];
+  for (let i = 0; i <= segCount; i++) {
+    const t = i / segCount;
+    const offset = 4 * t * (1 - t) * rise;
+    const x = Math.round((p1.x + dx * t + nx * offset) * 100) / 100;
+    const y = Math.round((p1.y + dy * t + ny * offset) * 100) / 100;
+    nodes.push({
+      localId: `ARC_${i}`,
+      x,
+      y,
+      support: 'none',
+      jointType: defaults.materialId?.startsWith('cable') || defaults.materialId?.startsWith('rope') ? 'hinge' : 'rigid',
+    });
+  }
+
+  const members = [];
+  for (let i = 0; i < segCount; i++) {
+    members.push({
+      n1: `ARC_${i}`,
+      n2: `ARC_${i + 1}`,
+      materialId: defaults.materialId || 'steel',
+      sizeMm: defaults.sizeMm || 85,
+      isDeck: Boolean(defaults.isDeck),
+      slackPct: defaults.slackPct || 0,
+      prestressPct: defaults.prestressPct || 0,
+    });
+  }
+
+  return { nodes, members };
+}
+
+/**
+ * Stamp a transformed subgraph (Ghost Blueprint, Axis Mirror, or Two-Point Arc) into the live blueprint:
+ * - Auto-Welds any incoming node within `weldTol` (0.14m) of an existing node
+ * - Deduplicates any overlapping member
+ * - Preserves material, cross-section, deck flag, cable slack/prestress, and node rigid/hinge attributes
+ */
+function stampSubgraphIntoBlueprint(blueprint, worldNodes, members, weldTol = 0.14) {
+  const idMap = new Map();
+  let addedNodes = 0;
+  let weldedNodes = 0;
+  let addedMembers = 0;
+  let skippedMembers = 0;
+  const placedMemberIds = [];
+
+  for (const wn of worldNodes) {
+    const existing = blueprint.nodes.find((n) => Math.hypot(n.x - wn.x, n.y - wn.y) <= weldTol);
+    if (existing) {
+      idMap.set(wn.localId, existing.id);
+      weldedNodes++;
+    } else {
+      const id = nextNodeId(blueprint);
+      blueprint.nodes.push({
+        id,
+        x: wn.x,
+        y: wn.y,
+        support: wn.support || 'none',
+        jointType: wn.jointType === 'hinge' ? 'hinge' : 'rigid',
+      });
+      idMap.set(wn.localId, id);
+      addedNodes++;
+    }
+  }
+
+  for (const m of members) {
+    const n1 = idMap.get(m.n1);
+    const n2 = idMap.get(m.n2);
+    if (!n1 || !n2 || n1 === n2) continue;
+    if (hasDuplicateMember(blueprint, n1, n2)) {
+      skippedMembers++;
+      continue;
+    }
+    const id = nextMemberId(blueprint);
+    blueprint.members.push({
+      id,
+      n1,
+      n2,
+      materialId: m.materialId || 'steel',
+      sizeMm: m.sizeMm || 85,
+      isDeck: Boolean(m.isDeck),
+      slackPct: m.slackPct || 0,
+      prestressPct: m.prestressPct || 0,
+    });
+    placedMemberIds.push(id);
+    addedMembers++;
+  }
+
+  return { addedNodes, weldedNodes, addedMembers, skippedMembers, placedMemberIds };
+}
+
+/**
  * Simple bounded Undo/Redo stack for blueprint edits.
  */
 class BlueprintHistory {
@@ -4906,6 +5211,11 @@ exports.nextMemberId = nextMemberId;
 exports.hasDuplicateMember = hasDuplicateMember;
 exports.splitMemberAtPoint = splitMemberAtPoint;
 exports.mirrorBlueprintHorizontally = mirrorBlueprintHorizontally;
+exports.extractSelectionSubgraph = extractSelectionSubgraph;
+exports.transformGhostSubgraph = transformGhostSubgraph;
+exports.mirrorSubgraphAcrossAxisX = mirrorSubgraphAcrossAxisX;
+exports.buildTwoPointArcSubgraph = buildTwoPointArcSubgraph;
+exports.stampSubgraphIntoBlueprint = stampSubgraphIntoBlueprint;
 exports.BlueprintHistory = BlueprintHistory;
 
 };
@@ -6373,6 +6683,119 @@ class FemCanvasRenderer {
   _drawEditorPreview(ctx, preview, nodeMap, members, deformScale) {
     ctx.save();
 
+    // 0A. Ghost Blueprint Stamp / Interactive Axis Mirror / Two-Point Arc Preview!
+    if (preview.ghostNodes && preview.ghostMembers) {
+      // Optional vertical dashed symmetry axis for Core Flow B (Axis Mirror)
+      if (preview.mirrorAxisX !== undefined && preview.mirrorAxisX !== null) {
+        const axScreen = this.worldToScreen(preview.mirrorAxisX, 0).x;
+        ctx.strokeStyle = '#22d3ee';
+        ctx.lineWidth = 2;
+        ctx.setLineDash([8, 6]);
+        ctx.beginPath();
+        ctx.moveTo(axScreen, 0);
+        ctx.lineTo(axScreen, this.height);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        ctx.font = '700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+        const tag = `对称轴 x = ${preview.mirrorAxisX.toFixed(2)} m`;
+        const tw = ctx.measureText(tag).width + 12;
+        ctx.fillStyle = 'rgba(11, 16, 23, 0.92)';
+        ctx.fillRect(axScreen - tw / 2, 64, tw, 18);
+        ctx.strokeStyle = '#22d3ee';
+        ctx.lineWidth = 1.2;
+        ctx.strokeRect(axScreen - tw / 2, 64, tw, 18);
+        ctx.fillStyle = '#67e8f9';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(tag, axScreen, 73);
+      }
+
+      const gMap = new Map();
+      for (const gn of preview.ghostNodes) gMap.set(gn.localId, gn);
+
+      // Translucent bright cyan ghost members
+      ctx.strokeStyle = 'rgba(34, 211, 238, 0.85)';
+      ctx.lineWidth = 3.2;
+      ctx.setLineDash([6, 4]);
+      ctx.beginPath();
+      for (const gm of preview.ghostMembers) {
+        const a = gMap.get(gm.n1);
+        const b = gMap.get(gm.n2);
+        if (!a || !b) continue;
+        const pa = this.worldToScreen(a.x, a.y);
+        const pb = this.worldToScreen(b.x, b.y);
+        ctx.moveTo(pa.x, pa.y);
+        ctx.lineTo(pb.x, pb.y);
+      }
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Ghost nodes + Auto-Weld magnetic match double rings!
+      const weldSet = new Set(preview.weldLocalIds || []);
+      for (const gn of preview.ghostNodes) {
+        const sp = this.worldToScreen(gn.x, gn.y);
+        const isWeld = weldSet.has(gn.localId);
+        if (isWeld) {
+          ctx.strokeStyle = '#34d399';
+          ctx.lineWidth = 2.4;
+          ctx.beginPath();
+          ctx.arc(sp.x, sp.y, 10.5, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+        ctx.beginPath();
+        ctx.arc(sp.x, sp.y, 4.5, 0, Math.PI * 2);
+        ctx.fillStyle = gn.jointType === 'hinge' ? '#0b1017' : isWeld ? '#34d399' : '#22d3ee';
+        ctx.fill();
+        ctx.lineWidth = 1.8;
+        ctx.strokeStyle = isWeld ? '#34d399' : '#a5f3fc';
+        ctx.stroke();
+      }
+
+      if (preview.hudLabel && preview.cursorWorld) {
+        const csp = this.worldToScreen(preview.cursorWorld.x, preview.cursorWorld.y);
+        ctx.font = '700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+        const tw = ctx.measureText(preview.hudLabel).width + 12;
+        ctx.fillStyle = 'rgba(11, 16, 23, 0.92)';
+        ctx.fillRect(csp.x + 12, csp.y - 26, tw, 18);
+        ctx.strokeStyle = '#22d3ee';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(csp.x + 12, csp.y - 26, tw, 18);
+        ctx.fillStyle = '#67e8f9';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(preview.hudLabel, csp.x + 18, csp.y - 17);
+      }
+      ctx.restore();
+      return;
+    }
+
+    // 0B. Two-Point Arc Stage 1 preview (Start point A picked, waiting for End point B)
+    if (preview.arcP1 && !preview.arcP2 && preview.cursorWorld) {
+      const p1 = this.worldToScreen(preview.arcP1.x, preview.arcP1.y);
+      const p2 = this.worldToScreen(preview.cursorWorld.x, preview.cursorWorld.y);
+      ctx.strokeStyle = '#22d3ee';
+      ctx.lineWidth = 2.2;
+      ctx.setLineDash([6, 4]);
+      ctx.beginPath();
+      ctx.moveTo(p1.x, p1.y);
+      ctx.lineTo(p2.x, p2.y);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      ctx.beginPath();
+      ctx.arc(p1.x, p1.y, 7, 0, Math.PI * 2);
+      ctx.stroke();
+
+      const span = Math.hypot(preview.cursorWorld.x - preview.arcP1.x, preview.cursorWorld.y - preview.arcP1.y);
+      ctx.font = '700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+      ctx.fillStyle = '#67e8f9';
+      ctx.textAlign = 'center';
+      ctx.fillText(`弧跨 L=${span.toFixed(2)}m（点击确定终点 B）`, 0.5 * (p1.x + p2.x), 0.5 * (p1.y + p2.y) - 12);
+      ctx.restore();
+      return;
+    }
+
     // 0. Box-select marquee rectangle (replace / add / subtract)
     if (preview.marquee) {
       const { x1, y1, x2, y2, mode } = preview.marquee;
@@ -6635,7 +7058,7 @@ exports.FemCanvasRenderer = FemCanvasRenderer;
 
 __modules["src/ui/editorController.js"] = function (module, exports, __require) {
 'use strict';
-const { nextNodeId, nextMemberId, hasDuplicateMember, splitMemberAtPoint } = __require("../core/blueprint.js");
+const { nextNodeId, nextMemberId, hasDuplicateMember, splitMemberAtPoint, transformGhostSubgraph, mirrorSubgraphAcrossAxisX, buildTwoPointArcSubgraph, stampSubgraphIntoBlueprint } = __require("../core/blueprint.js");
 
 /**
  * Interactive CAD/CAE Canvas Controller for FE-Lab.
@@ -6664,6 +7087,11 @@ class CanvasEditorController {
     this.snapTargetNodeId = null;
     this.splitTargetMemberId = null;
 
+    // Interactive Ghost Stamp (Core Flow A), Axis Mirror (Core Flow B), and Two-Point Arc states
+    this.ghostStamp = null; // { subgraph, flipH, flipV, rotDeg }
+    this.axisMirror = null; // { subgraph, axisX }
+    this.arcState = null;   // { p1, p2, rise, segments }
+
     this._bindEvents();
   }
 
@@ -6672,8 +7100,76 @@ class CanvasEditorController {
     this.pendingMemberNodeId = null;
     this.snapTargetNodeId = null;
     this.splitTargetMemberId = null;
+    this.ghostStamp = null;
+    this.axisMirror = null;
+    this.arcState = tool === 'arc' ? { p1: null, p2: null, rise: 1.5, segments: 6 } : null;
     this._updateCursorStyle();
     this.cb.onPreviewChange(this.getPreview());
+  }
+
+  startGhostStamp(subgraph) {
+    if (!subgraph) return false;
+    this.pendingMemberNodeId = null;
+    this.axisMirror = null;
+    this.arcState = null;
+    this.ghostStamp = { subgraph, flipH: false, flipV: false, rotDeg: 0 };
+    if (!this.cursorWorld) {
+      this.cursorWorld = { x: subgraph.anchorX + 2.0, y: subgraph.anchorY };
+    }
+    this.canvas.style.cursor = 'copy';
+    this.cb.onPreviewChange(this.getPreview());
+    return true;
+  }
+
+  transformGhost(action) {
+    if (!this.ghostStamp) return false;
+    if (action === 'flipH') this.ghostStamp.flipH = !this.ghostStamp.flipH;
+    else if (action === 'flipV') this.ghostStamp.flipV = !this.ghostStamp.flipV;
+    else if (action === 'rotCCW') this.ghostStamp.rotDeg = (this.ghostStamp.rotDeg + 90) % 360;
+    else if (action === 'rotCW') this.ghostStamp.rotDeg = (this.ghostStamp.rotDeg - 90 + 360) % 360;
+    else if (action === 'rotFineCCW') this.ghostStamp.rotDeg = (this.ghostStamp.rotDeg + 15) % 360;
+    else if (action === 'rotFineCW') this.ghostStamp.rotDeg = (this.ghostStamp.rotDeg - 15 + 360) % 360;
+    this.cb.onPreviewChange(this.getPreview());
+    return true;
+  }
+
+  startAxisMirror(subgraph) {
+    if (!subgraph) return false;
+    this.pendingMemberNodeId = null;
+    this.ghostStamp = null;
+    this.arcState = null;
+    const defaultAxis = Math.max(...subgraph.nodes.map((n) => n.x));
+    this.axisMirror = { subgraph, axisX: defaultAxis };
+    this.canvas.style.cursor = 'col-resize';
+    this.cb.onPreviewChange(this.getPreview());
+    return true;
+  }
+
+  adjustArcSegments(delta) {
+    if (!this.arcState) return false;
+    this.arcState.segments = Math.max(2, Math.min(16, this.arcState.segments + delta));
+    this.cb.onPreviewChange(this.getPreview());
+    return true;
+  }
+
+  cancelOverlayModes() {
+    if (this.ghostStamp || this.axisMirror) {
+      this.ghostStamp = null;
+      this.axisMirror = null;
+      this._updateCursorStyle();
+      this.cb.onPreviewChange(this.getPreview());
+      return true;
+    }
+    if (this.arcState && (this.arcState.p1 || this.arcState.p2)) {
+      this.arcState = { p1: null, p2: null, rise: 1.5, segments: this.arcState.segments };
+      this.cb.onPreviewChange(this.getPreview());
+      return true;
+    }
+    return false;
+  }
+
+  hasActiveOverlayMode() {
+    return Boolean(this.ghostStamp || this.axisMirror);
   }
 
   setSupportBrush(supportType) {
@@ -6697,7 +7193,124 @@ class CanvasEditorController {
     return false;
   }
 
+  _computeWeldIds(worldNodes, blueprint) {
+    const weldIds = [];
+    for (const wn of worldNodes) {
+      if (blueprint.nodes.some((n) => Math.hypot(n.x - wn.x, n.y - wn.y) <= 0.16)) {
+        weldIds.push(wn.localId);
+      }
+    }
+    return weldIds;
+  }
+
+  /**
+   * Magnetic auto-weld offset: if any ghost node is within 0.28m of an existing node,
+   * snap the entire ghost blueprint smoothly so those nodes align exactly!
+   */
+  _computeMagneticGhostResult(blueprint) {
+    if (!this.ghostStamp || !this.cursorWorld) return null;
+    let res = transformGhostSubgraph(this.ghostStamp.subgraph, {
+      tx: this.cursorWorld.x,
+      ty: this.cursorWorld.y,
+      flipH: this.ghostStamp.flipH,
+      flipV: this.ghostStamp.flipV,
+      rotDeg: this.ghostStamp.rotDeg,
+    });
+    let bestDx = 0;
+    let bestDy = 0;
+    let bestDist = 0.28;
+    for (const gn of res.nodes) {
+      for (const en of blueprint.nodes) {
+        const d = Math.hypot(en.x - gn.x, en.y - gn.y);
+        if (d < bestDist) {
+          bestDist = d;
+          bestDx = en.x - gn.x;
+          bestDy = en.y - gn.y;
+        }
+      }
+    }
+    if (bestDist < 0.28) {
+      res = {
+        nodes: res.nodes.map((n) => ({
+          ...n,
+          x: Math.round((n.x + bestDx) * 100) / 100,
+          y: Math.round((n.y + bestDy) * 100) / 100,
+        })),
+        members: res.members,
+      };
+    }
+    return res;
+  }
+
   getPreview() {
+    const ctx = this.cb.getContext();
+
+    if (this.ghostStamp && this.cursorWorld) {
+      const res = this._computeMagneticGhostResult(ctx.blueprint);
+      const weldLocalIds = this._computeWeldIds(res.nodes, ctx.blueprint);
+      const flags = [];
+      if (this.ghostStamp.flipH) flags.push('水平镜像');
+      if (this.ghostStamp.flipV) flags.push('垂直镜像');
+      if (this.ghostStamp.rotDeg) flags.push(`旋转${this.ghostStamp.rotDeg}°`);
+      const hudLabel = `虚影印章 ${flags.join('·') || '原姿态'} | 焊点:${weldLocalIds.length} | H/V翻转 Q/E转`;
+      return {
+        ghostNodes: res.nodes,
+        ghostMembers: res.members,
+        weldLocalIds,
+        cursorWorld: this.cursorWorld,
+        hudLabel,
+      };
+    }
+
+    if (this.axisMirror) {
+      const res = mirrorSubgraphAcrossAxisX(
+        this.axisMirror.subgraph,
+        this.axisMirror.axisX,
+        ctx.blueprint.experimentType
+      );
+      const weldLocalIds = this._computeWeldIds(res.nodes, ctx.blueprint);
+      return {
+        ghostNodes: res.nodes,
+        ghostMembers: res.members,
+        weldLocalIds,
+        mirrorAxisX: this.axisMirror.axisX,
+        cursorWorld: this.cursorWorld,
+        hudLabel: `轴对称镜像 | 共用焊点:${weldLocalIds.length} | 左键确认`,
+      };
+    }
+
+    if (this.arcState) {
+      if (this.arcState.p1 && this.arcState.p2) {
+        const res = buildTwoPointArcSubgraph(
+          this.arcState.p1,
+          this.arcState.p2,
+          this.arcState.rise,
+          this.arcState.segments,
+          this.cb.getNewMemberDefaults()
+        );
+        const weldLocalIds = this._computeWeldIds(res.nodes, ctx.blueprint);
+        return {
+          ghostNodes: res.nodes,
+          ghostMembers: res.members,
+          weldLocalIds,
+          cursorWorld: this.cursorWorld,
+          hudLabel: `两点生弧 拱高=${this.arcState.rise >= 0 ? '+' : ''}${this.arcState.rise.toFixed(2)}m · ${this.arcState.segments}段 ([/]调段数)`,
+        };
+      }
+      if (this.arcState.p1) {
+        return {
+          arcP1: this.arcState.p1,
+          arcP2: null,
+          cursorWorld: this.cursorWorld,
+        };
+      }
+      return {
+        tool: 'arc',
+        cursorWorld: this.cursorWorld,
+        snapTargetNodeId: this.snapTargetNodeId,
+      };
+    }
+
     if (this.dragging?.kind === 'marquee') {
       return {
         marquee: {
@@ -6746,6 +7359,7 @@ class CanvasEditorController {
       select: 'default',
       node: 'crosshair',
       member: 'crosshair',
+      arc: 'crosshair',
       support: 'pointer',
       joint: 'pointer',
       delete: 'not-allowed',
@@ -6806,6 +7420,50 @@ class CanvasEditorController {
       }
 
       if (e.button !== 0) return;
+
+      // CORE FLOW A: Confirm Ghost Blueprint Stamp (Shift+Click keeps stamping continuously!)
+      if (this.ghostStamp) {
+        if (!ctx.isEditAllowed) this.cb.onRequireEditMode();
+        const freshCtx = this.cb.getContext();
+        const res = this._computeMagneticGhostResult(freshCtx.blueprint);
+        if (res) {
+          this.cb.onMutateBlueprint((bp) => {
+            const out = stampSubgraphIntoBlueprint(bp, res.nodes, res.members, 0.16);
+            return {
+              selectMembers: out.placedMemberIds,
+              toast: `已落盘虚影：新增 ${out.addedMembers} 根构件（自动焊合 ${out.weldedNodes} 个节点）`,
+            };
+          });
+        }
+        if (!e.shiftKey) {
+          this.ghostStamp = null;
+          this._updateCursorStyle();
+        }
+        this.cb.onPreviewChange(this.getPreview());
+        return;
+      }
+
+      // CORE FLOW B: Confirm Interactive Axis Mirror
+      if (this.axisMirror) {
+        if (!ctx.isEditAllowed) this.cb.onRequireEditMode();
+        const freshCtx = this.cb.getContext();
+        const res = mirrorSubgraphAcrossAxisX(
+          this.axisMirror.subgraph,
+          this.axisMirror.axisX,
+          freshCtx.blueprint.experimentType
+        );
+        this.cb.onMutateBlueprint((bp) => {
+          const out = stampSubgraphIntoBlueprint(bp, res.nodes, res.members, 0.16);
+          return {
+            selectMembers: out.placedMemberIds,
+            toast: `对称镜像完成：新增 ${out.addedMembers} 根构件（自动合并 ${out.weldedNodes} 个对称轴节点）`,
+          };
+        });
+        this.axisMirror = null;
+        this._updateCursorStyle();
+        this.cb.onPreviewChange(this.getPreview());
+        return;
+      }
 
       // Bridge load carriage drag
       if (hit?.type === 'bridge-load' && (this.tool === 'select' || !ctx.isEditAllowed)) {
@@ -6893,6 +7551,43 @@ class CanvasEditorController {
           bp.nodes.push({ id, x: wx, y: wy, support });
           return { select: { type: 'node', id } };
         });
+        return;
+      }
+
+      // TWO-POINT ARC GENERATOR TOOL (Click A -> Click B -> Pull Rise -> Click to Confirm!)
+      if (this.tool === 'arc' && this.arcState) {
+        const magNode = this._findMagneticNode(pos.x, pos.y, freshCtx.frameState, freshCtx.deformScale);
+        const pt = magNode
+          ? { x: magNode.x0, y: magNode.y0 }
+          : {
+              x: this._snap(world.x, bypassSnap),
+              y: Math.max(freshCtx.blueprint.experimentType === 'press' ? 0 : -6, this._snap(world.y, bypassSnap)),
+            };
+
+        if (!this.arcState.p1) {
+          this.arcState.p1 = pt;
+        } else if (!this.arcState.p2) {
+          if (Math.hypot(pt.x - this.arcState.p1.x, pt.y - this.arcState.p1.y) > 0.4) {
+            this.arcState.p2 = pt;
+          }
+        } else {
+          const res = buildTwoPointArcSubgraph(
+            this.arcState.p1,
+            this.arcState.p2,
+            this.arcState.rise,
+            this.arcState.segments,
+            this.cb.getNewMemberDefaults()
+          );
+          this.cb.onMutateBlueprint((bp) => {
+            const out = stampSubgraphIntoBlueprint(bp, res.nodes, res.members, 0.16);
+            return {
+              selectMembers: out.placedMemberIds,
+              toast: `两点生弧完成：生成 ${out.addedMembers} 段弧形构件（焊合 ${out.weldedNodes} 个端点）`,
+            };
+          });
+          this.arcState = { p1: null, p2: null, rise: 1.5, segments: this.arcState.segments };
+        }
+        this.cb.onPreviewChange(this.getPreview());
         return;
       }
 
@@ -7062,9 +7757,58 @@ class CanvasEditorController {
         }
       }
 
+      // Live update for Ghost Stamp, Axis Mirror, and Two-Point Arc rise
+      if (this.ghostStamp) {
+        this.cursorWorld = {
+          x: this._snap(rawWorld.x, bypassSnap),
+          y: Math.max(ctx.blueprint.experimentType === 'press' ? 0 : -6, this._snap(rawWorld.y, bypassSnap)),
+        };
+        this.cb.onPreviewChange(this.getPreview());
+        return;
+      }
+
+      if (this.axisMirror) {
+        // Snap vertical symmetry axis to nearest existing node X (within 0.35m), bridge midspan, or grid!
+        let ax = this._snap(rawWorld.x, bypassSnap);
+        let bestD = 0.35;
+        for (const n of ctx.blueprint.nodes) {
+          const d = Math.abs(n.x - rawWorld.x);
+          if (d < bestD) {
+            bestD = d;
+            ax = n.x;
+          }
+        }
+        if (ctx.blueprint.experimentType === 'bridge' && ctx.blueprint.config.spanEnd > ctx.blueprint.config.spanStart) {
+          const midX = 0.5 * (ctx.blueprint.config.spanStart + ctx.blueprint.config.spanEnd);
+          if (Math.abs(midX - rawWorld.x) < bestD) ax = midX;
+        }
+        this.axisMirror.axisX = ax;
+        this.cursorWorld = { x: ax, y: rawWorld.y };
+        this.cb.onPreviewChange(this.getPreview());
+        return;
+      }
+
+      if (this.arcState && this.arcState.p1 && this.arcState.p2) {
+        const p1 = this.arcState.p1;
+        const p2 = this.arcState.p2;
+        const mx = 0.5 * (p1.x + p2.x);
+        const my = 0.5 * (p1.y + p2.y);
+        const dx = p2.x - p1.x;
+        const dy = p2.y - p1.y;
+        const L = Math.max(1e-4, Math.hypot(dx, dy));
+        const sign = dx >= 0 ? 1 : -1;
+        const nx = (-dy / L) * sign;
+        const ny = (dx / L) * sign;
+        const rawRise = (rawWorld.x - mx) * nx + (rawWorld.y - my) * ny;
+        this.arcState.rise = Math.round(rawRise * 4) / 4; // crisp 0.25m increments
+        this.cursorWorld = { x: rawWorld.x, y: rawWorld.y };
+        this.cb.onPreviewChange(this.getPreview());
+        return;
+      }
+
       // Hover state & magnetic snap detection
       const hit = this.renderer.hitTest(pos.x, pos.y, ctx.frameState, ctx.deformScale);
-      const magNode = (this.tool === 'member' || this.tool === 'node')
+      const magNode = (this.tool === 'member' || this.tool === 'node' || this.tool === 'arc')
         ? this._findMagneticNode(pos.x, pos.y, ctx.frameState, ctx.deformScale)
         : null;
 
@@ -7083,7 +7827,7 @@ class CanvasEditorController {
 
       this._updateCursorStyle(hit);
       this.cb.onHover(hit?.type === 'bridge-load' ? null : hit);
-      if (this.tool === 'node' || this.tool === 'member') {
+      if (this.tool === 'node' || this.tool === 'member' || this.tool === 'arc') {
         this.cb.onPreviewChange(this.getPreview());
       }
     });
@@ -7094,9 +7838,11 @@ class CanvasEditorController {
       this.dragging = null;
       this._updateCursorStyle();
 
-      // Short right-click (< 6px drag) cleanly breaks continuous member chain!
+      // Short right-click (< 6px drag) cleanly cancels ghost/mirror/arc or breaks continuous chain!
       if (prevDrag.kind === 'pan' && prevDrag.button === 2 && prevDrag.movedPx < 6) {
-        if (this.breakChain()) {
+        if (this.cancelOverlayModes()) {
+          this.cb.onToast?.('已取消当前虚影/镜像/生弧预览');
+        } else if (this.breakChain()) {
           this.cb.onToast?.('已断开连续连杆链条，点击任意位置开始新的一段');
         }
       }
@@ -7601,6 +8347,14 @@ function renderSettingsHtml(activeTab, settings) {
       <div class="wiki-entry">
         <div class="wiki-entry-head"><i class="sw-slack"></i><span>虚垂弧（松弛缆绳 0 kN）</span></div>
         <p>高强钢拉索与柔性尼龙绳索仅承受拉力（零抗压、零抗弯）。当两端距离小于原长时进入松弛态（Slack），轴力严格归零并按弧长守恒绘出自然下垂虚弧。</p>
+      </div>
+      <div class="wiki-entry">
+        <div class="wiki-entry-head"><i class="sw" style="background:rgba(249,115,22,0.45);border:1.5px solid #f97316;"></i><span>弯矩包络面（BMD 受拉侧）</span></div>
+        <p>切换至「弯矩 M」视图时，沿梁法线绘制半透明弯矩包络区，按结构力学惯例绘在受拉凸出侧；颜色按 |M|/My 映射并标注 Top 3 峰值（kN·m），柔索与纯铰杆零弯矩。</p>
+      </div>
+      <div class="wiki-entry">
+        <div class="wiki-entry-head"><i class="sw" style="background:#0f172a;border:2px solid #f8fafc;border-radius:50%;"></i><span>空心销轴（铰接节点 M=0）</span></div>
+        <p>使用「刚/铰节点 (6)」工具或右侧探针按钮可将节点切换为铰接销轴（空心双环）。铰接点仅传递剪力与轴力，节点弯矩严格释放为 0 kN·m。</p>
       </div>
     </div>
   `;

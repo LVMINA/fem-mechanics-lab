@@ -428,6 +428,14 @@ export function renderSettingsHtml(activeTab, settings) {
         <div class="wiki-entry-head"><i class="sw-slack"></i><span>虚垂弧（松弛缆绳 0 kN）</span></div>
         <p>高强钢拉索与柔性尼龙绳索仅承受拉力（零抗压、零抗弯）。当两端距离小于原长时进入松弛态（Slack），轴力严格归零并按弧长守恒绘出自然下垂虚弧。</p>
       </div>
+      <div class="wiki-entry">
+        <div class="wiki-entry-head"><i class="sw" style="background:rgba(249,115,22,0.45);border:1.5px solid #f97316;"></i><span>弯矩包络面（BMD 受拉侧）</span></div>
+        <p>切换至「弯矩 M」视图时，沿梁法线绘制半透明弯矩包络区，按结构力学惯例绘在受拉凸出侧；颜色按 |M|/My 映射并标注 Top 3 峰值（kN·m），柔索与纯铰杆零弯矩。</p>
+      </div>
+      <div class="wiki-entry">
+        <div class="wiki-entry-head"><i class="sw" style="background:#0f172a;border:2px solid #f8fafc;border-radius:50%;"></i><span>空心销轴（铰接节点 M=0）</span></div>
+        <p>使用「刚/铰节点 (6)」工具或右侧探针按钮可将节点切换为铰接销轴（空心双环）。铰接点仅传递剪力与轴力，节点弯矩严格释放为 0 kN·m。</p>
+      </div>
     </div>
   `;
 }

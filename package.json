@@ -1,7 +1,7 @@
 {
   "name": "fem-mechanics-lab",
-  "version": "1.0.0",
-  "description": "Playable 2D Finite Element Structural Mechanics Sandbox Lab (V1: Bridge & Press Machine)",
+  "version": "2.0.0",
+  "description": "Playable 2D Finite Element Structural Mechanics Sandbox Lab (V2: Dual Static/Dynamic Solver, BMD View & Hinges, CAD Ghost Stamp/Mirror/Arc)",
   "type": "module",
   "scripts": {
     "dev": "node server.mjs",

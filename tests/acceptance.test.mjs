@@ -9,7 +9,16 @@ import {
   createPressCellularBlueprint,
   PRESET_REGISTRY,
 } from '../src/experiments/presets.js';
-import { deepClone, splitMemberAtPoint, mirrorBlueprintHorizontally } from '../src/core/blueprint.js';
+import {
+  deepClone,
+  splitMemberAtPoint,
+  mirrorBlueprintHorizontally,
+  extractSelectionSubgraph,
+  transformGhostSubgraph,
+  mirrorSubgraphAcrossAxisX,
+  buildTwoPointArcSubgraph,
+  stampSubgraphIntoBlueprint,
+} from '../src/core/blueprint.js';
 import { captureRunSnapshot, computeComparisonDiff } from '../src/core/snapshot.js';
 
 function runUntil(backend, totalSeconds, dt = 1 / 60) {
@@ -501,4 +510,121 @@ test('Feature 10: V2 Dual-Mode Solver (Static directional catenary, Dynamic 2nd-
   const runSlow = runUntil(backend, 1.0, 1 / 60);
   assert.equal(runFast.summary.maxDeflectionY, runSlow.summary.maxDeflectionY);
   assert.equal(runFast.summary.leftReactionFy, runSlow.summary.leftReactionFy);
+});
+
+test('Feature 11: V2 CAD Tools (Ghost Blueprint Stamp + Auto-Weld, Interactive Axis Mirror, Two-Point Arc) & BMD Metrics', () => {
+  // 1. Ghost Blueprint Stamp: extract -> flipH -> rotate -> stamp with Auto-Weld & member dedup & property preservation
+  const bp = {
+    experimentType: 'bridge',
+    nodes: [
+      { id: 'N1', x: 0, y: 0, support: 'pin', jointType: 'rigid' },
+      { id: 'N2', x: 2, y: 0, support: 'none', jointType: 'hinge' },
+      { id: 'N3', x: 2, y: 2, support: 'none', jointType: 'rigid' },
+    ],
+    members: [
+      { id: 'M1', n1: 'N1', n2: 'N2', materialId: 'steel', sizeMm: 110, isDeck: true },
+      { id: 'M2', n1: 'N2', n2: 'N3', materialId: 'steel', sizeMm: 80, isDeck: false },
+      { id: 'M3', n1: 'N1', n2: 'N3', materialId: 'cable-steel', sizeMm: 36, slackPct: 4, prestressPct: 15 },
+    ],
+    config: { loadForceKn: 160, loadX: 2, solverMode: 'static', failureMode: 'elastic' },
+  };
+
+  const sub = extractSelectionSubgraph(bp, ['M1', 'M2', 'M3']);
+  assert.equal(sub.nodes.length, 3);
+  assert.equal(sub.members.length, 3);
+
+  // Flip horizontally (mirror left-right) and stamp adjacent at x = [2, 4] so N2(2,0) & N3(2,2) Auto-Weld!
+  // Anchor of sub is (1, 1); placing flipped anchor at (3, 1) puts its left edge at x=2, right edge at x=4
+  const flipped = transformGhostSubgraph(sub, { tx: 3, ty: 1, flipH: true, flipV: false, rotDeg: 0 });
+  const stampRes = stampSubgraphIntoBlueprint(bp, flipped.nodes, flipped.members);
+  assert.equal(stampRes.weldedNodes, 2, 'Two coincident nodes at x=2 should Auto-Weld');
+  assert.equal(stampRes.addedNodes, 1, 'Only right-end node at (4,0) should be newly added');
+  assert.equal(stampRes.skippedMembers, 1, 'Vertical post M2 at x=2 should be deduplicated');
+  assert.equal(stampRes.addedMembers, 2, 'Deck + cable mirrored halves should be added');
+
+  // Verify cable slackPct / prestressPct preserved on stamped copy
+  const newCable = bp.members.find((m) => m.id !== 'M3' && m.materialId === 'cable-steel');
+  assert.ok(newCable, 'Stamped cable member should exist');
+  assert.equal(newCable.slackPct, 4);
+  assert.equal(newCable.prestressPct, 15);
+
+  // Also test 90-degree rotation transform math
+  const rot90 = transformGhostSubgraph(sub, { tx: 5, ty: 2, flipH: false, flipV: false, rotDeg: 90 });
+  assert.equal(rot90.nodes.length, 3);
+
+  // 2. Interactive Axis Mirror across explicit axis x = 4.0 -> completes 8m symmetric truss!
+  const halfBp = {
+    experimentType: 'bridge',
+    nodes: [
+      { id: 'N1', x: 0, y: 0, support: 'pin', jointType: 'rigid' },
+      { id: 'N2', x: 4, y: 0, support: 'none', jointType: 'rigid' },
+      { id: 'N3', x: 4, y: 2.5, support: 'none', jointType: 'rigid' },
+    ],
+    members: [
+      { id: 'M1', n1: 'N1', n2: 'N2', materialId: 'steel', sizeMm: 100, isDeck: true },
+      { id: 'M2', n1: 'N1', n2: 'N3', materialId: 'steel', sizeMm: 90 },
+      { id: 'M3', n1: 'N2', n2: 'N3', materialId: 'steel', sizeMm: 80 },
+    ],
+    config: { loadForceKn: 200, loadX: 4, includeSelfWeight: false, solverMode: 'static', failureMode: 'elastic' },
+  };
+  const halfSub = extractSelectionSubgraph(halfBp, ['M1', 'M2', 'M3']);
+  const mirSub = mirrorSubgraphAcrossAxisX(halfSub, 4.0, 'bridge');
+  const mirStamp = stampSubgraphIntoBlueprint(halfBp, mirSub.nodes, mirSub.members);
+  assert.equal(mirStamp.weldedNodes, 2, 'Axis nodes N2 & N3 at x=4 must Auto-Weld');
+  assert.equal(mirStamp.skippedMembers, 1, 'Center vertical M3 on axis must be deduplicated');
+  assert.equal(halfBp.nodes.length, 4);
+  assert.equal(halfBp.members.length, 5);
+  const rightSup = halfBp.nodes.find((n) => Math.abs(n.x - 8) < 1e-4);
+  assert.equal(rightSup.support, 'roller', 'Pin support mirrored across axis should become roller');
+
+  const backend = new FrameFemBackend();
+  backend.initialize(halfBp);
+  const stMir = runUntil(backend, 1.5);
+  assert.equal(stMir.isStable, true);
+  assert.ok(Math.abs(stMir.summary.leftReactionFy - stMir.summary.rightReactionFy) < 200, 'Axis-mirrored bridge reactions must match');
+
+  // 3. Two-Point Arc Generator: upward arch (+rise) and downward hanging cable (-sag)
+  const archBp = {
+    experimentType: 'bridge',
+    nodes: [
+      { id: 'N1', x: 0, y: 0, support: 'pin' },
+      { id: 'N2', x: 10, y: 0, support: 'pin' },
+    ],
+    members: [],
+    config: { loadForceKn: 0, includeSelfWeight: true, solverMode: 'static', failureMode: 'elastic' },
+  };
+  const archSub = buildTwoPointArcSubgraph(
+    { x: 0, y: 0 },
+    { x: 10, y: 0 },
+    3.0,
+    6,
+    { materialId: 'steel', sizeMm: 100 }
+  );
+  assert.equal(archSub.nodes.length, 7);
+  assert.equal(archSub.members.length, 6);
+  // Apex at middle node should be at y = +3.0
+  assert.ok(Math.abs(archSub.nodes[3].y - 3.0) < 1e-4);
+
+  const archStamp = stampSubgraphIntoBlueprint(archBp, archSub.nodes, archSub.members);
+  assert.equal(archStamp.weldedNodes, 2, 'Arc endpoints must Auto-Weld to existing N1 & N2');
+  assert.equal(archBp.nodes.length, 7);
+  assert.equal(archBp.members.length, 6);
+
+  // Downward hanging cable sag (-2.5 m)
+  const cableArc = buildTwoPointArcSubgraph(
+    { x: 0, y: 4 },
+    { x: 10, y: 4 },
+    -2.5,
+    8,
+    { materialId: 'cable-steel', sizeMm: 36, slackPct: 0, prestressPct: 5 }
+  );
+  assert.equal(cableArc.members.length, 8);
+  assert.ok(Math.abs(cableArc.nodes[4].y - 1.5) < 1e-4, 'Negative rise should droop downward by 2.5m');
+
+  // 4. BMD metrics verification: rigid beam reports positive maxMoment, yieldMoment, bendingContributionPct
+  const mDeck = stMir.members.find((m) => m.isDeck);
+  assert.ok(mDeck.yieldMoment > 0, 'Steel beam must report positive yieldMoment');
+  assert.ok(mDeck.maxMoment >= 0 && mDeck.bendingContributionPct >= 0 && mDeck.bendingContributionPct <= 100);
+
+  console.log('\n[Feature 11 - CAD Ghost Stamp, Interactive Axis Mirror, Two-Point Arc & BMD Verified]');
 });
