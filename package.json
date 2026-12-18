@@ -1,0 +1,12 @@
+{
+  "name": "fem-mechanics-lab",
+  "version": "1.0.0",
+  "description": "Playable 2D Finite Element Structural Mechanics Sandbox Lab (V1: Bridge & Press Machine)",
+  "type": "module",
+  "scripts": {
+    "dev": "node server.mjs",
+    "start": "node server.mjs",
+    "build": "node build.mjs",
+    "test": "node --test tests/acceptance.test.mjs"
+  }
+}

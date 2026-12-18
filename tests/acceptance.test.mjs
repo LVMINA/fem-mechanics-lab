@@ -1,0 +1,427 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { FrameFemBackend } from '../src/solvers/frameFemBackend.js';
+import {
+  createBridgePrattBlueprint,
+  createBridgeArchBlueprint,
+  createBridgeCableStayedBlueprint,
+  createPressDualPathBlueprint,
+  createPressCellularBlueprint,
+  PRESET_REGISTRY,
+} from '../src/experiments/presets.js';
+import { deepClone, splitMemberAtPoint, mirrorBlueprintHorizontally } from '../src/core/blueprint.js';
+import { captureRunSnapshot, computeComparisonDiff } from '../src/core/snapshot.js';
+
+function runUntil(backend, totalSeconds, dt = 1 / 60) {
+  const steps = Math.round(totalSeconds / dt);
+  let state = backend.getFrameState();
+  for (let i = 0; i < steps; i++) {
+    state = backend.step(dt);
+    assert.equal(state.isStable, true, `Solver became unstable at step ${i}`);
+  }
+  return state;
+}
+
+test('Acceptance 1: Bridge 1/4 span vs 1/2 span comparison, equilibrium, reproducibility, and moving load', () => {
+  const bp = createBridgePrattBlueprint();
+  const backend = new FrameFemBackend();
+
+  // Run A: 1/4 span (x = 3.0 m)
+  backend.initialize(bp, { loadX: 3.0, movingLoad: false });
+  const runA = runUntil(backend, 2.2);
+  const snapA = captureRunSnapshot(runA, 'Run A (1/4跨)');
+
+  // Run B: Reset, keep everything identical except loadX = 6.0 m (1/2 span)
+  backend.initialize(bp, { loadX: 6.0, movingLoad: false });
+  const runB = runUntil(backend, 2.2);
+  const diffAB = computeComparisonDiff(snapA, runB);
+
+  // Run A2: Reset back to 1/4 span (x = 3.0 m) to verify exact reproducibility
+  backend.initialize(bp, { loadX: 3.0, movingLoad: false });
+  const runA2 = runUntil(backend, 2.2);
+
+  const rLeftA = runA.summary.leftReactionFy / 1000;
+  const rRightA = runA.summary.rightReactionFy / 1000;
+  const rLeftB = runB.summary.leftReactionFy / 1000;
+  const rRightB = runB.summary.rightReactionFy / 1000;
+
+  console.log('\n[Acceptance 1 - Bridge Comparison]');
+  console.log(
+    `  Run A (1/4 span x=3m): R_left=${rLeftA.toFixed(1)} kN, R_right=${rRightA.toFixed(1)} kN, maxUtil=${(runA.summary.maxUtilization * 100).toFixed(1)}% (${runA.summary.maxUtilMemberId}), maxDefl=${(runA.summary.maxDeflectionY * 1000).toFixed(2)} mm @ x=${runA.summary.maxDeflectionX}m (${runA.summary.maxDeflectionNodeId})`
+  );
+  console.log(
+    `  Run B (1/2 span x=6m): R_left=${rLeftB.toFixed(1)} kN, R_right=${rRightB.toFixed(1)} kN, maxUtil=${(runB.summary.maxUtilization * 100).toFixed(1)}% (${runB.summary.maxUtilMemberId}), maxDefl=${(runB.summary.maxDeflectionY * 1000).toFixed(2)} mm @ x=${runB.summary.maxDeflectionX}m (${runB.summary.maxDeflectionNodeId})`
+  );
+  console.log(
+    `  Top load-path shifts A->B:`,
+    diffAB.topShifts
+      .slice(0, 4)
+      .map((s) => `${s.id}: ${(s.prevUtil * 100).toFixed(1)}%->${(s.currUtil * 100).toFixed(1)}%`)
+      .join(', ')
+  );
+
+  // 1. Run A left reaction significantly larger than right reaction (~3:1 ratio for live load)
+  assert.ok(rLeftA > rRightA * 2.0, `Expected left reaction (${rLeftA}) >> right reaction (${rRightA}) at 1/4 span`);
+
+  // 2. Run B left and right reactions approximately equal (symmetry)
+  assert.ok(Math.abs(rLeftB - rRightB) < 1.0, `Expected symmetric reactions at 1/2 span, got ${rLeftB} vs ${rRightB}`);
+
+  // 3. Global vertical equilibrium conserved between Run A and Run B
+  assert.ok(Math.abs(runA.summary.totalReactionFy - runB.summary.totalReactionFy) < 500);
+
+  // 4. Max deflection position shifts from left quarter-span to midspan
+  assert.ok(runA.summary.maxDeflectionX < 5.0);
+  assert.equal(runB.summary.maxDeflectionX, 6.0);
+
+  // 5. Reproducibility: Run A2 matches Run A identically
+  assert.ok(Math.abs(runA.summary.leftReactionFy - runA2.summary.leftReactionFy) < 1e-6);
+  assert.ok(Math.abs(runA.summary.maxDeflectionY - runA2.summary.maxDeflectionY) < 1e-9);
+  assert.equal(runA.summary.maxUtilMemberId, runA2.summary.maxUtilMemberId);
+
+  // 6. Moving load shifts peak stress/deflection across bridge
+  backend.initialize(bp, { loadX: 1.5, movingLoad: true, movingSpeed: 3.0 });
+  const early = runUntil(backend, 0.8);
+  const late = runUntil(backend, 2.5);
+  assert.ok(late.bridgeState.loadX > early.bridgeState.loadX + 3.0);
+  assert.ok(late.summary.rightReactionFy > early.summary.rightReactionFy + 100e3);
+
+  // 7. Secondary Arch preset also solves cleanly
+  const arch = createBridgeArchBlueprint();
+  backend.initialize(arch, { loadX: 6.0 });
+  const archState = runUntil(backend, 1.5);
+  assert.equal(archState.isStable, true);
+  assert.ok(Math.abs(archState.summary.leftReactionFy - archState.summary.rightReactionFy) < 2000);
+});
+
+test('Acceptance 2: Press progressive loading, first failure, and load redistribution to adjacent intact members', () => {
+  const bp = createPressDualPathBlueprint();
+  const backend = new FrameFemBackend();
+  backend.initialize(bp, { failureMode: 'plastic' });
+
+  let stateBeforeFail = null;
+  let stateAtFail = null;
+  let stateAfterRedistrib = null;
+
+  const dt = 1 / 60;
+  let failStep = -1;
+
+  for (let step = 1; step <= 600; step++) {
+    const st = backend.step(dt);
+    assert.equal(st.isStable, true, `Instability at step ${step}`);
+    for (const n of st.nodes) {
+      assert.ok(Number.isFinite(n.ux) && Number.isFinite(n.uy), 'NaN nodal displacement detected');
+    }
+
+    if (!st.summary.firstFailureEvent) {
+      stateBeforeFail = st;
+    } else if (failStep === -1) {
+      failStep = step;
+      stateAtFail = st;
+    } else if (step === failStep + 25) {
+      stateAfterRedistrib = st;
+    }
+  }
+
+  const finalState = backend.getFrameState();
+
+  assert.ok(stateBeforeFail, 'Specimen should have an elastic loading phase before first failure');
+  assert.ok(stateAtFail && stateAtFail.summary.firstFailureEvent, 'Specimen must reach a first failure event');
+  assert.ok(stateAfterRedistrib, 'Simulation must continue stably after first failure');
+
+  const firstFailId = stateAtFail.summary.firstFailureEvent.memberId;
+
+  const jumpedNeighbors = [];
+  for (const mAfter of stateAfterRedistrib.members) {
+    if (mAfter.id === firstFailId || mAfter.status === 'fractured') continue;
+    const mBefore = stateBeforeFail.members.find((m) => m.id === mAfter.id);
+    if (!mBefore) continue;
+    const deltaU = mAfter.utilization - mBefore.utilization;
+    if (deltaU > 0.05) {
+      jumpedNeighbors.push({ id: mAfter.id, beforeU: mBefore.utilization, afterU: mAfter.utilization, deltaU });
+    }
+  }
+
+  console.log('\n[Acceptance 2 - Press Progressive Failure & Load Redistribution]');
+  console.log(
+    `  First failure: ${stateAtFail.summary.firstFailureEvent.message} @ stroke=${(stateAtFail.pressState.stroke * 1000).toFixed(1)}mm`
+  );
+  console.log(
+    `  Neighbors picking up load (+25 steps):`,
+    jumpedNeighbors.map((j) => `${j.id}: ${(j.beforeU * 100).toFixed(1)}% -> ${(j.afterU * 100).toFixed(1)}%`).join(', ')
+  );
+  console.log(
+    `  Final state (stroke=${(finalState.pressState.stroke * 1000).toFixed(1)}mm): intact=${finalState.summary.intactCount}, yielding=${finalState.summary.yieldingCount}, buckled=${finalState.summary.buckledCount}, fractured=${finalState.summary.fracturedCount}`
+  );
+
+  assert.ok(jumpedNeighbors.length >= 2);
+  assert.equal(finalState.isStable, true);
+
+  // Also test cellular secondary press preset for full stability & progressive failure
+  const cellBp = createPressCellularBlueprint();
+  backend.initialize(cellBp, { failureMode: 'plastic' });
+  const cellFinal = runUntil(backend, 6.0);
+  assert.equal(cellFinal.isStable, true);
+  assert.ok(cellFinal.summary.firstFailureEvent !== null);
+});
+
+test('Acceptance 3: Single-variable structural edit produces measurable load-path & deflection feedback', () => {
+  const baseBp = createBridgePrattBlueprint();
+  const backend = new FrameFemBackend();
+
+  backend.initialize(baseBp, { loadX: 6.0 });
+  const baseState = runUntil(backend, 2.0);
+
+  // Edit A: Remove a key diagonal M19 (N9-N4)
+  const removedBp = deepClone(baseBp);
+  removedBp.members = removedBp.members.filter((m) => m.id !== 'M19');
+  backend.initialize(removedBp, { loadX: 6.0 });
+  const removedState = runUntil(backend, 2.0);
+
+  // Edit B: Thicken center chords M3, M4, M8, M9 from 78mm to 150mm
+  const stiffBp = deepClone(baseBp);
+  for (const m of stiffBp.members) {
+    if (['M3', 'M4', 'M8', 'M9'].includes(m.id)) m.sizeMm = 150;
+  }
+  backend.initialize(stiffBp, { loadX: 6.0 });
+  const stiffState = runUntil(backend, 2.0);
+
+  // Edit C: Move right roller support inward from N7 (x=12) to N6 (x=10)
+  const movedSupBp = deepClone(baseBp);
+  movedSupBp.nodes.find((n) => n.id === 'N7').support = 'none';
+  movedSupBp.nodes.find((n) => n.id === 'N6').support = 'roller';
+  backend.initialize(movedSupBp, { loadX: 6.0 });
+  const movedSupState = runUntil(backend, 2.0);
+
+  console.log('\n[Acceptance 3 - Single-Variable Edit Feedback]');
+  console.log(
+    `  Baseline:         maxDefl=${(baseState.summary.maxDeflectionY * 1000).toFixed(2)} mm, maxUtil=${(baseState.summary.maxUtilization * 100).toFixed(1)}% (${baseState.summary.maxUtilMemberId}), R_R=${(baseState.summary.rightReactionFy / 1000).toFixed(1)} kN`
+  );
+  console.log(
+    `  Remove M19 diag:  maxDefl=${(removedState.summary.maxDeflectionY * 1000).toFixed(2)} mm, maxUtil=${(removedState.summary.maxUtilization * 100).toFixed(1)}% (${removedState.summary.maxUtilMemberId})`
+  );
+  console.log(
+    `  Thicken chords:   maxDefl=${(stiffState.summary.maxDeflectionY * 1000).toFixed(2)} mm, maxUtil=${(stiffState.summary.maxUtilization * 100).toFixed(1)}% (${stiffState.summary.maxUtilMemberId})`
+  );
+  console.log(
+    `  Move support N6:  maxDefl=${(movedSupState.summary.maxDeflectionY * 1000).toFixed(2)} mm, R_L=${(movedSupState.summary.leftReactionFy / 1000).toFixed(1)} kN, R_R=${(movedSupState.summary.rightReactionFy / 1000).toFixed(1)} kN`
+  );
+
+  assert.ok(Math.abs(removedState.summary.maxDeflectionY) > Math.abs(baseState.summary.maxDeflectionY) * 1.1);
+  assert.ok(Math.abs(stiffState.summary.maxDeflectionY) < Math.abs(baseState.summary.maxDeflectionY) * 0.85);
+  assert.ok(movedSupState.summary.rightReactionFy > baseState.summary.rightReactionFy * 1.12);
+});
+
+test('Acceptance 4: Honest scientific disclosure metadata is complete and structured', () => {
+  const backend = new FrameFemBackend();
+  const disc = backend.getDisclosure();
+  assert.ok(disc.solverMethod.length > 10);
+  assert.ok(disc.computedQuantities.length >= 5);
+  assert.ok(disc.visualApproximations.length >= 4);
+  assert.ok(disc.assumptions.length >= 2);
+});
+
+test('Feature 5: Failure Mode Switch (elastic vs plastic vs fracture) works deterministically', () => {
+  const pressBp = createPressDualPathBlueprint();
+  const backend = new FrameFemBackend();
+
+  // 1. Elastic mode: never yields, buckles, or fractures; allows eta > 100%
+  backend.initialize(pressBp, { failureMode: 'elastic' });
+  const elasticEnd = runUntil(backend, 3.0);
+  assert.equal(elasticEnd.summary.fracturedCount, 0);
+  assert.equal(elasticEnd.summary.yieldingCount, 0);
+  assert.equal(elasticEnd.summary.buckledCount, 0);
+  assert.ok(elasticEnd.summary.maxUtilization > 1.2, `Elastic mode should report overload > 120%, got ${(elasticEnd.summary.maxUtilization * 100).toFixed(1)}%`);
+
+  // 2. Plastic mode: allows yield/buckling redistribution, never fractures
+  backend.initialize(pressBp, { failureMode: 'plastic' });
+  const plasticEnd = runUntil(backend, 5.0);
+  assert.equal(plasticEnd.summary.fracturedCount, 0, 'Plastic mode must never fracture members');
+  assert.ok(
+    plasticEnd.summary.yieldingCount + plasticEnd.summary.buckledCount >= 2,
+    'Plastic mode should show yielding/buckling'
+  );
+  assert.equal(plasticEnd.isStable, true);
+
+  console.log('\n[Feature 5 - Failure Modes Verified]');
+  console.log(`  elastic (3s): maxUtil=${(elasticEnd.summary.maxUtilization * 100).toFixed(1)}%, fractured=${elasticEnd.summary.fracturedCount}`);
+  console.log(`  plastic (5s): yielding=${plasticEnd.summary.yieldingCount}, buckled=${plasticEnd.summary.buckledCount}, fractured=${plasticEnd.summary.fracturedCount}`);
+});
+
+test('Feature 6: Flexible Tension-Only Cables/Ropes (slack in compression, taut in tension, cable-stayed bridge)', () => {
+  const backend = new FrameFemBackend();
+
+  // 1. Pure compression on a vertical rope -> must go SLACK with 0 force and 0 bending moment!
+  const compCableBp = {
+    experimentType: 'press',
+    nodes: [
+      { id: 'N1', x: 0, y: 0, support: 'pin' },
+      { id: 'N2', x: 0, y: 2.0, support: 'none' },
+    ],
+    members: [
+      { id: 'C1', n1: 'N1', n2: 'N2', materialId: 'rope-nylon', sizeMm: 30, isDeck: false },
+    ],
+    config: { pressSpeedMmS: 30, maxStrokeMm: 100, includeSelfWeight: false, failureMode: 'fracture' },
+  };
+  backend.initialize(compCableBp);
+  const slackSt = runUntil(backend, 1.0);
+  const c1 = slackSt.members[0];
+  assert.equal(c1.status, 'slack', `Compressed rope must enter slack state, got ${c1.status}`);
+  assert.equal(c1.axialForce, 0, 'Slack rope must carry strictly 0 axial force');
+  assert.equal(c1.moment1, 0, 'Flexible rope must carry strictly 0 bending moment');
+  assert.equal(c1.moment2, 0);
+
+  // 2. Cable-Stayed Bridge Preset: taut cables under tension, compression pylon, load-path shift left->right
+  const cableBridge = createBridgeCableStayedBlueprint();
+  backend.initialize(cableBridge, { loadX: 2.5, loadForceKn: 480 });
+  const leftLoadSt = runUntil(backend, 2.0);
+  assert.equal(leftLoadSt.isStable, true);
+
+  const leftStay = leftLoadSt.members.find((m) => m.id === 'M10'); // Left stay cable (N9-N2)
+  const rightStay = leftLoadSt.members.find((m) => m.id === 'M13'); // Right stay cable (N9-N6)
+  const pylon = leftLoadSt.members.find((m) => m.id === 'M7');      // Central tower (N4-N8)
+
+  assert.ok(leftStay.axialForce > 100e3, `Left stay cable M10 should carry strong tension, got ${leftStay.axialForce / 1000} kN`);
+  assert.equal(leftStay.moment1, 0, 'Stay cable must carry zero bending moment');
+  assert.ok(pylon.axialForce < -100e3, `Central pylon M7 should be in compression, got ${pylon.axialForce / 1000} kN`);
+
+  // Move load to right span (x = 9.5 m): right stay cable takes over tension!
+  backend.initialize(cableBridge, { loadX: 9.5, loadForceKn: 480 });
+  const rightLoadSt = runUntil(backend, 2.0);
+  const leftStayR = rightLoadSt.members.find((m) => m.id === 'M10');
+  const rightStayR = rightLoadSt.members.find((m) => m.id === 'M13');
+  assert.ok(rightStayR.axialForce > leftStayR.axialForce, 'Right stay M13 should carry more tension when load is on right span');
+
+  console.log('\n[Feature 6 - Flexible Cables & Cable-Stayed Bridge Verified]');
+  console.log(`  Compressed nylon rope: status=${c1.status}, N=${c1.axialForce} N, M=${c1.moment1} N*m`);
+  console.log(`  Cable-stayed @x=2.5m: M10(left)=${(leftStay.axialForce / 1000).toFixed(1)} kN, M13(right)=${(rightStay.axialForce / 1000).toFixed(1)} kN, Pylon=${(pylon.axialForce / 1000).toFixed(1)} kN`);
+  console.log(`  Cable-stayed @x=9.5m: M10(left)=${(leftStayR.axialForce / 1000).toFixed(1)} kN, M13(right)=${(rightStayR.axialForce / 1000).toFixed(1)} kN`);
+});
+
+test('Feature 7: All 9 real-world bridge presets solve cleanly and stably under default loads', () => {
+  const backend = new FrameFemBackend();
+  assert.equal(PRESET_REGISTRY.bridge.length, 9);
+  for (const preset of PRESET_REGISTRY.bridge) {
+    const bp = preset.factory();
+    assert.equal(bp.config.failureMode, 'elastic', `${preset.id} default failureMode should be elastic`);
+    backend.initialize(bp);
+    const st = runUntil(backend, 2.0);
+    assert.equal(st.isStable, true, `${preset.id} became unstable`);
+    assert.equal(st.summary.fracturedCount, 0, `${preset.id} should not fracture under default load`);
+    assert.ok(st.summary.totalReactionFy > 100e3, `${preset.id} should carry real vertical load`);
+  }
+
+  // Regression check: Suspension bridge moving load stays strictly on roadway deck [0, 16] and never climbs backstay cables (-2..0 or 16..18)!
+  const susp = PRESET_REGISTRY.bridge.find((p) => p.id === 'bridge-suspension').factory();
+  backend.initialize(susp, { movingLoad: true, movingSpeed: 6.0, loadX: 14.0 });
+  for (let i = 0; i < 240; i++) {
+    const st = backend.step(1 / 60);
+    assert.ok(
+      st.bridgeState.loadX >= 0 && st.bridgeState.loadX <= 16.0,
+      `Suspension load escaped deck onto anchor cable: x=${st.bridgeState.loadX}`
+    );
+    assert.ok(
+      Math.abs(st.bridgeState.loadY) < 0.6,
+      `Suspension load climbed off deck elevation: y=${st.bridgeState.loadY}`
+    );
+  }
+});
+
+test('Feature 8: Split-member node insertion & horizontal mirror symmetry produce valid solvable blueprints', () => {
+  const halfTruss = {
+    experimentType: 'bridge',
+    nodes: [
+      { id: 'N1', x: 0, y: 0, support: 'pin' },
+      { id: 'N2', x: 4, y: 0, support: 'none' },
+      { id: 'N3', x: 4, y: 2, support: 'none' },
+    ],
+    members: [
+      { id: 'M1', n1: 'N1', n2: 'N2', materialId: 'steel', sizeMm: 90, isDeck: true },
+      { id: 'M2', n1: 'N1', n2: 'N3', materialId: 'steel', sizeMm: 90, isDeck: false },
+      { id: 'M3', n1: 'N2', n2: 'N3', materialId: 'steel', sizeMm: 80, isDeck: false },
+    ],
+    config: { loadForceKn: 200, loadX: 4.0, includeSelfWeight: false, failureMode: 'fracture' },
+  };
+
+  // Split bottom chord M1 at x=2 -> inserts N4(2,0)
+  const splitRes = splitMemberAtPoint(halfTruss, 'M1', 2.0, 0);
+  assert.ok(splitRes && splitRes.newNodeId === 'N4');
+  assert.equal(halfTruss.nodes.length, 4);
+  assert.equal(halfTruss.members.length, 4);
+
+  // Mirror across rightmost axis (x=4) -> creates full 8m symmetric truss with roller at x=8!
+  const mirRes = mirrorBlueprintHorizontally(halfTruss);
+  assert.equal(mirRes.addedNodes, 2); // N1 mirrored to (8,0), N4 mirrored to (6,0); N2 & N3 shared on axis!
+  assert.equal(mirRes.addedMembers, 3); // M3 on axis is deduplicated!
+  const rightEnd = halfTruss.nodes.find((n) => Math.abs(n.x - 8) < 1e-4);
+  assert.equal(rightEnd.support, 'roller');
+
+  const backend = new FrameFemBackend();
+  backend.initialize(halfTruss);
+  const st = runUntil(backend, 1.5);
+  assert.equal(st.isStable, true);
+  assert.ok(Math.abs(st.summary.leftReactionFy - st.summary.rightReactionFy) < 1000, 'Mirrored truss should have symmetric reactions');
+});
+
+test('Feature 9: Exact Euler-Bernoulli mesh-independence (unsplit vs split continuous steel beam) & unsupported span check', () => {
+  const backend = new FrameFemBackend();
+
+  // A. Simply-supported 4m beam with 100 kN at midpoint: unsplit (1 member) vs split (2 members) must match PL/4 = 100 kN*m!
+  const beamUnsplit = {
+    experimentType: 'bridge',
+    nodes: [
+      { id: 'N1', x: 0, y: 0, support: 'pin' },
+      { id: 'N2', x: 4, y: 0, support: 'roller' },
+    ],
+    members: [{ id: 'M1', n1: 'N1', n2: 'N2', materialId: 'steel', sizeMm: 140, isDeck: true }],
+    config: { loadForceKn: 100, loadX: 2.0, includeSelfWeight: false, failureMode: 'elastic' },
+  };
+  const beamSplit = {
+    experimentType: 'bridge',
+    nodes: [
+      { id: 'N1', x: 0, y: 0, support: 'pin' },
+      { id: 'N2', x: 2, y: 0, support: 'none' },
+      { id: 'N3', x: 4, y: 0, support: 'roller' },
+    ],
+    members: [
+      { id: 'M1', n1: 'N1', n2: 'N2', materialId: 'steel', sizeMm: 140, isDeck: true },
+      { id: 'M2', n1: 'N2', n2: 'N3', materialId: 'steel', sizeMm: 140, isDeck: true },
+    ],
+    config: { loadForceKn: 100, loadX: 2.0, includeSelfWeight: false, failureMode: 'elastic' },
+  };
+
+  backend.initialize(beamUnsplit);
+  const sUnsplit = runUntil(backend, 1.8);
+  backend.initialize(beamSplit);
+  const sSplit = runUntil(backend, 1.8);
+
+  const u1 = sUnsplit.members[0].utilization;
+  const u2 = sSplit.members[0].utilization;
+  const mPeak1 = Math.abs(sUnsplit.members[0].midMoment) / 1000;
+  const mPeak2 = Math.abs(sSplit.members[0].moment2) / 1000;
+
+  assert.ok(Math.abs(mPeak1 - 100.0) < 0.5, `Expected exact PL/4 = 100 kN*m, got ${mPeak1}`);
+  assert.ok(Math.abs(u1 - u2) < 0.01, `Unsplit (${u1}) and split (${u2}) continuous beams must have identical utilization!`);
+
+  // B. User's Cable-Stayed Bridge regression: deleting stay cable + node makes the unsupported 4m span WEAKER, never stronger!
+  const bp = createBridgeCableStayedBlueprint();
+  bp.nodes = bp.nodes.filter((n) => n.id !== 'N2');
+  bp.members = bp.members.filter((m) => !['M1', 'M2', 'M10'].includes(m.id));
+  bp.members.push({ id: 'M17', n1: 'N1', n2: 'N3', materialId: 'steel', sizeMm: 95, isDeck: true });
+
+  backend.initialize(bp, { loadX: 2.0, loadForceKn: 380, failureMode: 'elastic' });
+  const sUnsupported = runUntil(backend, 2.0);
+  const m17 = sUnsupported.members.find((m) => m.id === 'M17');
+
+  backend.initialize(bp, { loadX: 10.0, loadForceKn: 380, failureMode: 'elastic' });
+  const sCableSupported = runUntil(backend, 2.0);
+  const m5 = sCableSupported.members.find((m) => m.id === 'M5');
+
+  assert.ok(
+    m17.utilization > m5.utilization * 1.4,
+    `Unsupported 4m span M17 (${(m17.utilization * 100).toFixed(1)}%) must be significantly higher stress than cable-supported right span (${(m5.utilization * 100).toFixed(1)}%)`
+  );
+
+  console.log('\n[Feature 9 - Mesh Independence & Interior Beam Bending Verified]');
+  console.log(`  4m unsplit vs 2+2m split beam: M=${mPeak1.toFixed(2)} vs ${mPeak2.toFixed(2)} kN*m, util=${(u1 * 100).toFixed(2)}% vs ${(u2 * 100).toFixed(2)}%`);
+  console.log(`  Cable-stayed unsupported 4m M17 (${(m17.utilization * 100).toFixed(1)}%) vs cable-supported M5 (${(m5.utilization * 100).toFixed(1)}%)`);
+});
