@@ -297,6 +297,8 @@ export class CanvasEditorController {
               materialId: defaults.materialId,
               sizeMm: defaults.sizeMm,
               isDeck: defaults.isDeck,
+              slackPct: defaults.slackPct || 0,
+              prestressPct: defaults.prestressPct || 0,
             });
             return { select: { type: 'member', id } };
           });

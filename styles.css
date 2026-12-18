@@ -262,6 +262,26 @@ html, body {
   background: rgba(56, 189, 248, 0.2);
 }
 
+.cable-params-box {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+}
+
+.btn-hint-1x {
+  background: rgba(245, 158, 11, 0.2);
+  border: 1px solid rgba(245, 158, 11, 0.6);
+  color: #fde68a;
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 3px 7px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.btn-hint-1x:hover {
+  background: rgba(245, 158, 11, 0.35);
+}
+
 /* Settings Modal Tabs & Encyclopedia */
 .settings-tabs {
   display: flex;
