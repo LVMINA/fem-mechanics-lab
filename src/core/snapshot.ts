@@ -1,15 +1,112 @@
 /**
- * Run Snapshot & A/B Comparison Engine.
+ * Run Snapshot & A/B Comparison Engine (Pure TypeScript — ZERO Vue imports).
  * Captures key physical observables + deformed geometry + member utilization map
  * so the user can modify a single variable, re-run, and see both numeric deltas and
  * a ghost deformed contour overlay on the canvas.
  */
 
-export function captureRunSnapshot(frameState, label = '') {
+import type {
+  MemberStatus,
+  SimulationFrameState,
+} from './backendInterface.ts';
+import type { ExperimentType, SupportType } from './schema.ts';
+
+export interface SnapshotSupportReaction {
+  id: string;
+  x0: number;
+  y0: number;
+  support: SupportType;
+  rx: number;
+  ry: number;
+  mz: number;
+}
+
+export interface SnapshotGhostNode {
+  id: string;
+  x0: number;
+  y0: number;
+  ux: number;
+  uy: number;
+}
+
+export interface SnapshotGhostMember {
+  id: string;
+  n1: string;
+  n2: string;
+  status: MemberStatus;
+  utilization: number;
+}
+
+export interface SnapshotFirstFailure {
+  memberId: string;
+  time: number;
+  type: MemberStatus;
+  message: string;
+  strokeMm: number | null;
+}
+
+export interface RunSnapshot {
+  id: string;
+  label: string;
+  timestamp: string;
+  experimentType: ExperimentType;
+  simTime: number;
+  maxUtilization: number;
+  maxUtilMemberId: string | null;
+  maxDeflectionMm: number;
+  maxDeflectionYmm: number;
+  maxDeflectionX: number;
+  maxDeflectionNodeId: string | null;
+  leftReactionKn: number;
+  rightReactionKn: number;
+  totalReactionKn: number;
+  supportReactions: SnapshotSupportReaction[];
+  firstFailure: SnapshotFirstFailure | null;
+  fracturedCount: number;
+  yieldingCount: number;
+  buckledCount: number;
+  bridgeLoadX: number | null;
+  bridgeLoadForceKn: number | null;
+  pressStrokeMm: number | null;
+  pressForceKn: number | null;
+  memberUtilMap: Record<string, number>;
+  memberAxialMap: Record<string, number>;
+  ghostNodes: SnapshotGhostNode[];
+  ghostMembers: SnapshotGhostMember[];
+}
+
+export interface MemberShift {
+  id: string;
+  prevUtil: number;
+  currUtil: number;
+  deltaUtil: number;
+  prevAxialKn: number;
+  currAxialKn: number;
+  deltaAxialKn: number;
+}
+
+export interface ComparisonDiff {
+  baseline: RunSnapshot;
+  current: RunSnapshot;
+  deltas: {
+    maxUtilization: number;
+    maxDeflectionMm: number;
+    maxDeflectionX: number;
+    leftReactionKn: number;
+    rightReactionKn: number;
+    pressForceKn: number | null;
+  };
+  topShifts: MemberShift[];
+}
+
+export function captureRunSnapshot(
+  frameState: SimulationFrameState | null | undefined,
+  label = ''
+): RunSnapshot | null {
   if (!frameState) return null;
 
   const s = frameState.summary;
-  const supportReactions = frameState.nodes
+  const supportReactions: SnapshotSupportReaction[] = frameState.nodes
     .filter((n) => n.support && n.support !== 'none')
     .map((n) => ({
       id: n.id,
@@ -22,14 +119,14 @@ export function captureRunSnapshot(frameState, label = '') {
     }))
     .sort((a, b) => a.x0 - b.x0);
 
-  const memberUtilMap = {};
-  const memberAxialMap = {};
+  const memberUtilMap: Record<string, number> = {};
+  const memberAxialMap: Record<string, number> = {};
   for (const m of frameState.members) {
     memberUtilMap[m.id] = m.utilization;
     memberAxialMap[m.id] = m.axialForce;
   }
 
-  const ghostNodes = frameState.nodes.map((n) => ({
+  const ghostNodes: SnapshotGhostNode[] = frameState.nodes.map((n) => ({
     id: n.id,
     x0: n.x0,
     y0: n.y0,
@@ -37,7 +134,7 @@ export function captureRunSnapshot(frameState, label = '') {
     uy: n.uy,
   }));
 
-  const ghostMembers = frameState.members.map((m) => ({
+  const ghostMembers: SnapshotGhostMember[] = frameState.members.map((m) => ({
     id: m.id,
     n1: m.n1,
     n2: m.n2,
@@ -84,7 +181,7 @@ export function captureRunSnapshot(frameState, label = '') {
   };
 }
 
-function buildAutoLabel(frameState) {
+function buildAutoLabel(frameState: SimulationFrameState): string {
   if (frameState.bridgeState) {
     const b = frameState.bridgeState;
     const pct = Math.round((b.loadFraction || 0) * 100);
@@ -100,11 +197,15 @@ function buildAutoLabel(frameState) {
 /**
  * Compute top load-path shifts between baseline snapshot A and current frame B.
  */
-export function computeComparisonDiff(baseline, currentFrame) {
+export function computeComparisonDiff(
+  baseline: RunSnapshot | null | undefined,
+  currentFrame: SimulationFrameState | null | undefined
+): ComparisonDiff | null {
   if (!baseline || !currentFrame) return null;
   const curr = captureRunSnapshot(currentFrame, '当前运行');
+  if (!curr) return null;
 
-  const memberShifts = [];
+  const memberShifts: MemberShift[] = [];
   for (const m of currentFrame.members) {
     const prevU = baseline.memberUtilMap[m.id];
     if (prevU !== undefined) {

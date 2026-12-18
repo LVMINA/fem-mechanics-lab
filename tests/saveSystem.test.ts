@@ -14,7 +14,7 @@ import {
   sanitizeSaveNameToFilename,
   validateRouteFilename,
 } from '../src/server/saveMiddleware';
-import { createBridgeCableStayedBlueprint } from '../src/experiments/presets.js';
+import { createBridgeCableStayedBlueprint } from '../src/experiments/presets';
 
 const tempDirs: string[] = [];
 

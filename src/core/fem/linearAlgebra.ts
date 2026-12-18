@@ -1,16 +1,24 @@
 /**
- * Dense Linear System Solver (Gaussian Elimination with Partial Pivoting)
+ * Dense Linear System Solver (Gaussian Elimination with Partial Pivoting).
  * Uses flat Float64Array storage for high speed in 2D structural FEM (30..300 DOFs).
  * Includes automatic tiny Tikhonov diagonal regularization fallback so fractured mechanisms
  * never yield NaN or singular blowup.
+ * Pure TypeScript — ZERO Vue imports.
  */
 
-export function solveLinearSystem(A, b, n) {
-  // Work on copies so caller's stiffness matrix can be reused if needed
+export interface LinearSolveResult {
+  ok: boolean;
+  x: Float64Array;
+}
+
+export function solveLinearSystem(
+  A: Float64Array,
+  b: Float64Array,
+  n: number
+): LinearSolveResult {
   const M = new Float64Array(A);
   const rhs = new Float64Array(b);
 
-  // Compute characteristic diagonal scale for safe singularity detection
   let maxDiag = 0;
   for (let i = 0; i < n; i++) {
     const d = Math.abs(M[i * n + i]);
@@ -18,7 +26,6 @@ export function solveLinearSystem(A, b, n) {
   }
   const pivotFloor = Math.max(1e-10, maxDiag * 1e-13);
 
-  // Forward elimination with partial pivoting
   for (let k = 0; k < n; k++) {
     let pivotRow = k;
     let pivotVal = Math.abs(M[k * n + k]);
@@ -31,7 +38,6 @@ export function solveLinearSystem(A, b, n) {
     }
 
     if (pivotVal < pivotFloor) {
-      // Soft diagonal regularization for near-singular DOF (e.g., detached mechanism)
       M[k * n + k] += Math.max(1.0, maxDiag * 1e-7);
       pivotRow = k;
     }
@@ -67,7 +73,6 @@ export function solveLinearSystem(A, b, n) {
     }
   }
 
-  // Back substitution
   const x = new Float64Array(n);
   for (let i = n - 1; i >= 0; i--) {
     const rowI = i * n;

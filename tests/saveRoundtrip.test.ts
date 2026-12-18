@@ -5,8 +5,8 @@ import {
   validateAndNormalizeSaveEnvelope,
   type LabBlueprint,
 } from '../src/core/schema';
-import { FrameFemBackend } from '../src/core/fem/index.js';
-import { createBridgeCableStayedBlueprint } from '../src/experiments/presets.js';
+import { FrameFemBackend } from '../src/core/fem/index';
+import { createBridgeCableStayedBlueprint } from '../src/experiments/presets';
 
 describe('Lossless Save/Load Fine-Field Roundtrip (tests/saveRoundtrip.test.ts)', () => {
   it('preserves gravity OFF, cable slack/prestress, Deck flags, supports, joints, and load config 100% identically', () => {

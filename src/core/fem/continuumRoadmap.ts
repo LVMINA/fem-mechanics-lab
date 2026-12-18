@@ -1,7 +1,5 @@
-import { SimulationBackend } from '../core/backendInterface.js';
-
 /**
- * Architectural Extension Stub for Long-Term Roadmap:
+ * Architectural Extension Stub for Long-Term Roadmap (Pure TypeScript — ZERO Vue imports):
  * Experiment 4 — Independent Industrial Drop-Hammer Material Impact Testing Rig.
  *
  * STRICT CONTENT BOUNDARY:
@@ -11,23 +9,24 @@ import { SimulationBackend } from '../core/backendInterface.js';
  * - Focuses solely on contact zone indentation, plastic deformation, elastic rebound,
  *   and internal von Mises stress / equivalent plastic strain field visualization.
  * - Explicitly excludes any weapon ballistics, lethality evaluation, or armor penetration optimization.
- *
- * Integration Contract:
- * Implements the exact same `SimulationBackend` interface as `FrameFemBackend` and outputs
- * `continuumField` (2D grid/mesh scalar fields + contact force-time curve) into `SimulationFrameState`,
- * allowing the unified Lab Shell (timeline, colorbars, inspector, snapshots, disclosure) to render
- * continuum impact tests without rewriting the lab UI.
  */
+
+import {
+  SimulationBackend,
+  type DisclosureInfo,
+  type SimulationFrameState,
+} from '../backendInterface.ts';
+
 export class IndustrialDropHammerBackendStub extends SimulationBackend {
-  get id() {
+  get id(): string {
     return 'continuum-drop-hammer-2d-planned';
   }
 
-  get displayName() {
+  get displayName(): string {
     return '工业落锤材料冲击 2D 弹塑性接触求解器（长期规划接口预留）';
   }
 
-  getDisclosure() {
+  getDisclosure(): DisclosureInfo {
     return {
       solverMethod: '规划中：2D 显式弹塑性有限元 / MPM 接触求解器（工业落锤试验台专用）',
       computedQuantities: [
@@ -43,19 +42,19 @@ export class IndustrialDropHammerBackendStub extends SimulationBackend {
     };
   }
 
-  initialize() {
+  initialize(): SimulationFrameState | null {
     throw new Error('IndustrialDropHammerBackend is a roadmap architectural stub for post-V1.');
   }
 
-  updateRuntimeConfig() {
+  updateRuntimeConfig(): SimulationFrameState | null {
     return null;
   }
 
-  step() {
+  step(): SimulationFrameState {
     throw new Error('IndustrialDropHammerBackend is not active in V1.');
   }
 
-  getFrameState() {
+  getFrameState(): SimulationFrameState | null {
     return null;
   }
 }

@@ -1,10 +1,10 @@
 import { describe, it, expect } from 'vitest';
-import { FrameFemBackend } from '../src/solvers/frameFemBackend.js';
+import { FrameFemBackend } from '../src/core/fem/index';
 import {
   createBridgeCableStayedBlueprint,
   createPressDualPathBlueprint,
   createBridgePrattBlueprint,
-} from '../src/experiments/presets.js';
+} from '../src/experiments/presets';
 
 function mustFind<T extends { id: string }>(list: T[], id: string): T {
   const item = list.find((entry) => entry.id === id);

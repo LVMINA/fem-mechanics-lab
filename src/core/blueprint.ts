@@ -1,12 +1,96 @@
 /**
- * Blueprint model, deep cloning, structural helpers, and Undo/Redo history manager.
+ * Blueprint model, deep cloning, structural helpers, and legacy Undo/Redo history manager.
+ * Pure TypeScript — ZERO Vue imports.
  */
 
-export function deepClone(obj) {
-  return JSON.parse(JSON.stringify(obj));
+import type {
+  BlueprintMember,
+  BlueprintNode,
+  ExperimentType,
+  JointType,
+  LabBlueprint,
+  SupportType,
+} from './schema.ts';
+
+export interface SubgraphNode {
+  localId: string;
+  rx: number;
+  ry: number;
+  x: number;
+  y: number;
+  support: SupportType;
+  jointType: JointType;
 }
 
-export function createEmptyBlueprint(experimentType = 'bridge') {
+export interface SubgraphWorldNode {
+  localId: string;
+  x: number;
+  y: number;
+  support: SupportType;
+  jointType: JointType;
+}
+
+export interface SubgraphMember {
+  n1: string;
+  n2: string;
+  materialId: string;
+  sizeMm: number;
+  isDeck: boolean;
+  slackPct: number;
+  prestressPct: number;
+}
+
+export interface SelectionSubgraph {
+  anchorX: number;
+  anchorY: number;
+  nodes: SubgraphNode[];
+  members: SubgraphMember[];
+}
+
+export interface TransformedSubgraph {
+  nodes: SubgraphWorldNode[];
+  members: SubgraphMember[];
+}
+
+export interface GhostTransformOptions {
+  tx: number;
+  ty: number;
+  flipH?: boolean;
+  flipV?: boolean;
+  rotDeg?: number;
+}
+
+export interface ArcMemberDefaults {
+  materialId?: string;
+  sizeMm?: number;
+  isDeck?: boolean;
+  slackPct?: number;
+  prestressPct?: number;
+}
+
+export interface SplitMemberResult {
+  newNodeId: string;
+  memberIds: [string, string];
+}
+
+export interface MirrorBlueprintResult {
+  addedNodes: number;
+  addedMembers: number;
+}
+
+export interface StampSubgraphResult {
+  addedNodes: number;
+  weldedNodes: number;
+  addedMembers: number;
+  skippedMembers: number;
+  placedMemberIds: string[];
+}
+
+export function deepClone<T>(obj: T): T {
+  return JSON.parse(JSON.stringify(obj)) as T;
+}
+
+export function createEmptyBlueprint(experimentType: ExperimentType = 'bridge'): LabBlueprint {
   return {
     experimentType,
     name: experimentType === 'bridge' ? '空白桥梁画布' : '空白压机试件',
@@ -37,7 +121,7 @@ export function createEmptyBlueprint(experimentType = 'bridge') {
   };
 }
 
-export function nextNodeId(blueprint) {
+export function nextNodeId(blueprint: LabBlueprint): string {
   let maxN = 0;
   for (const n of blueprint.nodes) {
     const m = /^N(\d+)$/.exec(n.id);
@@ -46,7 +130,7 @@ export function nextNodeId(blueprint) {
   return `N${maxN + 1}`;
 }
 
-export function nextMemberId(blueprint) {
+export function nextMemberId(blueprint: LabBlueprint): string {
   let maxM = 0;
   for (const mem of blueprint.members) {
     const m = /^M(\d+)$/.exec(mem.id);
@@ -55,7 +139,7 @@ export function nextMemberId(blueprint) {
   return `M${maxM + 1}`;
 }
 
-export function hasDuplicateMember(blueprint, n1, n2) {
+export function hasDuplicateMember(blueprint: LabBlueprint, n1: string, n2: string): boolean {
   return blueprint.members.some(
     (m) => (m.n1 === n1 && m.n2 === n2) || (m.n1 === n2 && m.n2 === n1)
   );
@@ -65,7 +149,12 @@ export function hasDuplicateMember(blueprint, n1, n2) {
  * Split an existing member at world coordinate (wx, wy) by inserting a new node
  * and replacing the original member with two matching sub-members.
  */
-export function splitMemberAtPoint(blueprint, memberId, wx, wy) {
+export function splitMemberAtPoint(
+  blueprint: LabBlueprint,
+  memberId: string,
+  wx: number,
+  wy: number
+): SplitMemberResult | null {
   const idx = blueprint.members.findIndex((m) => m.id === memberId);
   if (idx < 0) return null;
   const mem = blueprint.members[idx];
@@ -82,7 +171,7 @@ export function splitMemberAtPoint(blueprint, memberId, wx, wy) {
   const px = Math.round((n1.x + t * dx) * 100) / 100;
   const py = Math.round((n1.y + t * dy) * 100) / 100;
 
-  const newNode = {
+  const newNode: BlueprintNode = {
     id: nextNodeId(blueprint),
     x: px,
     y: py,
@@ -92,7 +181,7 @@ export function splitMemberAtPoint(blueprint, memberId, wx, wy) {
 
   // Replace original member with two members preserving material, size, and deck flag
   blueprint.members.splice(idx, 1);
-  const mA = {
+  const mA: BlueprintMember = {
     id: nextMemberId(blueprint),
     n1: mem.n1,
     n2: newNode.id,
@@ -101,7 +190,7 @@ export function splitMemberAtPoint(blueprint, memberId, wx, wy) {
     isDeck: mem.isDeck,
   };
   blueprint.members.push(mA);
-  const mB = {
+  const mB: BlueprintMember = {
     id: nextMemberId(blueprint),
     n1: newNode.id,
     n2: mem.n2,
@@ -117,9 +206,8 @@ export function splitMemberAtPoint(blueprint, memberId, wx, wy) {
 /**
  * Mirror the current structure horizontally across its rightmost X coordinate (pivot axis),
  * automatically merging nodes lying on the symmetry axis.
- * Makes building symmetric bridges or press frames 2x faster!
  */
-export function mirrorBlueprintHorizontally(blueprint) {
+export function mirrorBlueprintHorizontally(blueprint: LabBlueprint): MirrorBlueprintResult {
   if (!blueprint.nodes || blueprint.nodes.length < 2) return { addedNodes: 0, addedMembers: 0 };
 
   let maxX = -Infinity;
@@ -131,21 +219,19 @@ export function mirrorBlueprintHorizontally(blueprint) {
 
   const origNodes = blueprint.nodes.slice();
   const origMembers = blueprint.members.slice();
-  const mirrorNodeMap = new Map();
+  const mirrorNodeMap = new Map<string, string>();
   let addedNodes = 0;
   let addedMembers = 0;
 
   for (const n of origNodes) {
     const mx = Math.round((2 * axisX - n.x) * 100) / 100;
     const my = n.y;
-    // Check if an existing node already sits at (mx, my) (e.g., on the symmetry axis)
     const existing = blueprint.nodes.find((k) => Math.hypot(k.x - mx, k.y - my) <= tol);
     if (existing) {
       mirrorNodeMap.set(n.id, existing.id);
     } else {
       const id = nextNodeId(blueprint);
-      // Mirror pin support on far right as roller in bridge mode to keep statically clean expansion!
-      const mirroredSupport =
+      const mirroredSupport: SupportType =
         blueprint.experimentType === 'bridge' && n.support === 'pin' ? 'roller' : n.support;
       blueprint.nodes.push({ id, x: mx, y: my, support: mirroredSupport });
       mirrorNodeMap.set(n.id, id);
@@ -176,12 +262,15 @@ export function mirrorBlueprintHorizontally(blueprint) {
  * Extract a portable subgraph from selected member IDs (implicitly carrying both endpoint nodes
  * and all member/node attributes: material, size, deck, cable slack/prestress, support, jointType).
  */
-export function extractSelectionSubgraph(blueprint, memberIds) {
+export function extractSelectionSubgraph(
+  blueprint: LabBlueprint,
+  memberIds: Iterable<string> | null | undefined
+): SelectionSubgraph | null {
   const idSet = new Set(memberIds || []);
   const members = blueprint.members.filter((m) => idSet.has(m.id));
   if (members.length === 0) return null;
 
-  const nodeIdSet = new Set();
+  const nodeIdSet = new Set<string>();
   for (const m of members) {
     nodeIdSet.add(m.n1);
     nodeIdSet.add(m.n2);
@@ -199,11 +288,10 @@ export function extractSelectionSubgraph(blueprint, memberIds) {
     if (n.y < minY) minY = n.y;
     if (n.y > maxY) maxY = n.y;
   }
-  // Anchor at bounding-box center snapped cleanly to 0.5m grid so grid placement feels crisp
   const anchorX = Math.round(((minX + maxX) * 0.5) * 2) / 2;
   const anchorY = Math.round(((minY + maxY) * 0.5) * 2) / 2;
 
-  const nodes = rawNodes.map((n) => ({
+  const nodes: SubgraphNode[] = rawNodes.map((n) => ({
     localId: n.id,
     rx: n.x - anchorX,
     ry: n.y - anchorY,
@@ -213,7 +301,7 @@ export function extractSelectionSubgraph(blueprint, memberIds) {
     jointType: n.jointType === 'hinge' ? 'hinge' : 'rigid',
   }));
 
-  const mems = members.map((m) => ({
+  const mems: SubgraphMember[] = members.map((m) => ({
     n1: m.n1,
     n2: m.n2,
     materialId: m.materialId || 'steel',
@@ -229,12 +317,15 @@ export function extractSelectionSubgraph(blueprint, memberIds) {
 /**
  * Transform a Ghost Blueprint subgraph (H flip, V flip, rotation in degrees) placed at target world (tx, ty).
  */
-export function transformGhostSubgraph(subgraph, { tx, ty, flipH = false, flipV = false, rotDeg = 0 }) {
+export function transformGhostSubgraph(
+  subgraph: SelectionSubgraph,
+  { tx, ty, flipH = false, flipV = false, rotDeg = 0 }: GhostTransformOptions
+): TransformedSubgraph {
   const rad = (rotDeg * Math.PI) / 180;
   const cos = Math.cos(rad);
   const sin = Math.sin(rad);
 
-  const worldNodes = subgraph.nodes.map((n) => {
+  const worldNodes: SubgraphWorldNode[] = subgraph.nodes.map((n) => {
     const sx = flipH ? -n.rx : n.rx;
     const sy = flipV ? -n.ry : n.ry;
     const rx = sx * cos - sy * sin;
@@ -254,11 +345,15 @@ export function transformGhostSubgraph(subgraph, { tx, ty, flipH = false, flipV 
 /**
  * Mirror a selection subgraph horizontally across a user-chosen vertical symmetry axis x = axisX.
  */
-export function mirrorSubgraphAcrossAxisX(subgraph, axisX, experimentType = 'bridge') {
-  const worldNodes = subgraph.nodes.map((n) => {
+export function mirrorSubgraphAcrossAxisX(
+  subgraph: SelectionSubgraph,
+  axisX: number,
+  experimentType: ExperimentType = 'bridge'
+): TransformedSubgraph {
+  const worldNodes: SubgraphWorldNode[] = subgraph.nodes.map((n) => {
     const mx = Math.round((2 * axisX - n.x) * 100) / 100;
     const isOnAxis = Math.abs(n.x - axisX) <= 0.08;
-    const mirroredSupport =
+    const mirroredSupport: SupportType =
       !isOnAxis && experimentType === 'bridge' && n.support === 'pin' ? 'roller' : n.support;
     return {
       localId: n.localId,
@@ -274,17 +369,26 @@ export function mirrorSubgraphAcrossAxisX(subgraph, axisX, experimentType = 'bri
 /**
  * Generate a smooth parabolic Two-Point Arc (upward arch when rise > 0, hanging cable when rise < 0).
  */
-export function buildTwoPointArcSubgraph(p1, p2, rise, segments, defaults) {
+export function buildTwoPointArcSubgraph(
+  p1: { x: number; y: number },
+  p2: { x: number; y: number },
+  rise: number,
+  segments: number,
+  defaults: ArcMemberDefaults
+): TransformedSubgraph {
   const segCount = Math.max(2, Math.min(16, Math.round(segments || 6)));
   const dx = p2.x - p1.x;
   const dy = p2.y - p1.y;
   const L = Math.max(1e-4, Math.hypot(dx, dy));
-  // Upward normal (-dy/L, dx/L) flipped if p2 is left of p1 so positive rise always bows UP (+y)
   const sign = dx >= 0 ? 1 : -1;
   const nx = (-dy / L) * sign;
   const ny = (dx / L) * sign;
 
-  const nodes = [];
+  const isCableMat =
+    Boolean(defaults.materialId?.startsWith('cable')) ||
+    Boolean(defaults.materialId?.startsWith('rope'));
+
+  const nodes: SubgraphWorldNode[] = [];
   for (let i = 0; i <= segCount; i++) {
     const t = i / segCount;
     const offset = 4 * t * (1 - t) * rise;
@@ -295,11 +399,11 @@ export function buildTwoPointArcSubgraph(p1, p2, rise, segments, defaults) {
       x,
       y,
       support: 'none',
-      jointType: defaults.materialId?.startsWith('cable') || defaults.materialId?.startsWith('rope') ? 'hinge' : 'rigid',
+      jointType: isCableMat ? 'hinge' : 'rigid',
     });
   }
 
-  const members = [];
+  const members: SubgraphMember[] = [];
   for (let i = 0; i < segCount; i++) {
     members.push({
       n1: `ARC_${i}`,
@@ -321,13 +425,18 @@ export function buildTwoPointArcSubgraph(p1, p2, rise, segments, defaults) {
  * - Deduplicates any overlapping member
  * - Preserves material, cross-section, deck flag, cable slack/prestress, and node rigid/hinge attributes
  */
-export function stampSubgraphIntoBlueprint(blueprint, worldNodes, members, weldTol = 0.14) {
-  const idMap = new Map();
+export function stampSubgraphIntoBlueprint(
+  blueprint: LabBlueprint,
+  worldNodes: SubgraphWorldNode[],
+  members: SubgraphMember[],
+  weldTol = 0.14
+): StampSubgraphResult {
+  const idMap = new Map<string, string>();
   let addedNodes = 0;
   let weldedNodes = 0;
   let addedMembers = 0;
   let skippedMembers = 0;
-  const placedMemberIds = [];
+  const placedMemberIds: string[] = [];
 
   for (const wn of worldNodes) {
     const existing = blueprint.nodes.find((n) => Math.hypot(n.x - wn.x, n.y - wn.y) <= weldTol);
@@ -378,18 +487,22 @@ export function stampSubgraphIntoBlueprint(blueprint, worldNodes, members, weldT
  * Simple bounded Undo/Redo stack for blueprint edits.
  */
 export class BlueprintHistory {
+  limit: number;
+  undoStack: LabBlueprint[];
+  redoStack: LabBlueprint[];
+
   constructor(limit = 60) {
     this.limit = limit;
     this.undoStack = [];
     this.redoStack = [];
   }
 
-  clear() {
+  clear(): void {
     this.undoStack = [];
     this.redoStack = [];
   }
 
-  push(blueprintSnapshot) {
+  push(blueprintSnapshot: LabBlueprint): void {
     this.undoStack.push(deepClone(blueprintSnapshot));
     if (this.undoStack.length > this.limit) {
       this.undoStack.shift();
@@ -397,23 +510,23 @@ export class BlueprintHistory {
     this.redoStack = [];
   }
 
-  canUndo() {
+  canUndo(): boolean {
     return this.undoStack.length > 0;
   }
 
-  canRedo() {
+  canRedo(): boolean {
     return this.redoStack.length > 0;
   }
 
-  undo(currentBlueprint) {
+  undo(currentBlueprint: LabBlueprint): LabBlueprint | null {
     if (!this.canUndo()) return null;
     this.redoStack.push(deepClone(currentBlueprint));
-    return this.undoStack.pop();
+    return this.undoStack.pop() ?? null;
   }
 
-  redo(currentBlueprint) {
+  redo(currentBlueprint: LabBlueprint): LabBlueprint | null {
     if (!this.canRedo()) return null;
     this.undoStack.push(deepClone(currentBlueprint));
-    return this.redoStack.pop();
+    return this.redoStack.pop() ?? null;
   }
 }

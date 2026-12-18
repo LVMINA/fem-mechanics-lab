@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue';
-import { getGradientCss } from '../ui/colormaps.js';
+import { getGradientCss } from '../core/canvas/colormaps';
 import { labController } from '../bridge/labController';
 import { useEditorStore } from '../stores/editorStore';
 import { useTelemetryStore } from '../stores/telemetryStore';

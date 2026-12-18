@@ -1,10 +1,19 @@
 /**
- * Experiment Station Registry.
+ * Experiment Station Registry (Pure TypeScript — ZERO Vue imports).
  * Clearly distinguishes V1 Implemented Stations vs Long-Term Roadmap Stations,
  * while demonstrating how all stations share one unified Lab Shell.
  */
 
-export const EXPERIMENT_STATIONS = [
+export interface ExperimentStationDef {
+  id: 'bridge' | 'press' | 'tower-crane' | 'drop-hammer';
+  name: string;
+  shortName: string;
+  status: 'v1' | 'roadmap';
+  backendId: string;
+  summary: string;
+}
+
+export const EXPERIMENT_STATIONS: ExperimentStationDef[] = [
   {
     id: 'bridge',
     name: '实验一：桥梁承重',

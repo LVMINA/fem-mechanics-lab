@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue';
-import { EXPERIMENT_STATIONS } from '../experiments/experimentTypes.js';
-import { PRESET_REGISTRY } from '../experiments/presets.js';
+import { EXPERIMENT_STATIONS } from '../experiments/experimentTypes';
+import { PRESET_REGISTRY } from '../experiments/presets';
 import { useEditorStore, type ViewMode } from '../stores/editorStore';
 import { useTelemetryStore } from '../stores/telemetryStore';
 import { labController } from '../bridge/labController';

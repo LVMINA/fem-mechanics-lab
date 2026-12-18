@@ -1,89 +1,98 @@
-import { getMemberDisplayColor, getMomentColorAlpha } from './colormaps.js';
-
 /**
- * High-DPI 2D Engineering CAE Canvas Renderer.
- * Upgrades:
- * - Clean severed-stub rendering for fractured members (no full-span spiderweb lines)
- * - Accurate local-curvature beam interpolation (prevents rubber-noodle distortion at large deformations)
- * - Flexible tension-only cable/rope rendering with arc-length-conserving parabolic slack sag curve
- * - Active warning halo strictly synced to active load (>=85% or active plasticity), never flashing on unloaded blue bars
+ * High-DPI 2D Engineering CAE Canvas Renderer (Pure TypeScript — ZERO Vue imports).
+ * Delegates camera & hit-testing to `viewport.ts` and `hitTest.ts`.
  */
+
+import type {
+  MemberFrameState,
+  MemberInteriorLoadView,
+  NodeFrameState,
+  SimulationFrameState,
+} from '../backendInterface.ts';
+import type { LabBlueprint, SupportType } from '../schema.ts';
+import type { RunSnapshot } from '../snapshot.ts';
+import { getMemberDisplayColor, getMomentColorAlpha } from './colormaps.ts';
+import { hitTestFrame, hitTestMembersInBox } from './hitTest.ts';
+import type {
+  CameraState,
+  EditorPreview,
+  HitTarget,
+  Point2D,
+  RenderState,
+} from './types.ts';
+import { ViewportController } from './viewport.ts';
+
+interface PeakCandidate {
+  sx: number;
+  sy: number;
+  wx: number;
+  wy: number;
+  memberId: string;
+  absM: number;
+  valM: number;
+  ratio: number;
+}
+
 export class FemCanvasRenderer {
-  constructor(canvas) {
+  canvas: HTMLCanvasElement;
+  ctx: CanvasRenderingContext2D;
+  viewport: ViewportController;
+  dpr: number;
+  animPhase: number;
+
+  constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
-    this.ctx = canvas.getContext('2d');
+    const context = canvas.getContext('2d');
+    if (!context) {
+      throw new Error('Failed to acquire 2D canvas context');
+    }
+    this.ctx = context;
     this.dpr = window.devicePixelRatio || 1;
-    this.width = 800;
-    this.height = 500;
-
-    this.camera = {
-      centerX: 6.0,
-      centerY: 1.0,
-      pixelsPerMeter: 72,
-    };
-
+    this.viewport = new ViewportController(800, 500);
     this.animPhase = 0;
   }
 
-  resize() {
-    const rect = this.canvas.parentElement.getBoundingClientRect();
+  get width(): number {
+    return this.viewport.width;
+  }
+
+  get height(): number {
+    return this.viewport.height;
+  }
+
+  get camera(): CameraState {
+    return this.viewport.camera;
+  }
+
+  set camera(cam: CameraState) {
+    this.viewport.camera = cam;
+  }
+
+  resize(): void {
+    const parent = this.canvas.parentElement;
+    if (!parent) return;
+    const rect = parent.getBoundingClientRect();
     this.dpr = window.devicePixelRatio || 1;
-    this.width = Math.max(300, Math.floor(rect.width));
-    this.height = Math.max(240, Math.floor(rect.height));
-    this.canvas.width = Math.floor(this.width * this.dpr);
-    this.canvas.height = Math.floor(this.height * this.dpr);
-    this.canvas.style.width = `${this.width}px`;
-    this.canvas.style.height = `${this.height}px`;
+    this.viewport.setSize(rect.width, rect.height);
+    this.canvas.width = Math.floor(this.viewport.width * this.dpr);
+    this.canvas.height = Math.floor(this.viewport.height * this.dpr);
+    this.canvas.style.width = `${this.viewport.width}px`;
+    this.canvas.style.height = `${this.viewport.height}px`;
   }
 
-  fitBlueprint(blueprint) {
-    if (!blueprint || !blueprint.nodes || blueprint.nodes.length === 0) {
-      if (blueprint?.experimentType === 'press') {
-        this.camera = { centerX: 2.0, centerY: 1.6, pixelsPerMeter: 120 };
-      } else {
-        this.camera = { centerX: 6.0, centerY: 1.2, pixelsPerMeter: 68 };
-      }
-      return;
-    }
-
-    let minX = Infinity;
-    let maxX = -Infinity;
-    let minY = Infinity;
-    let maxY = -Infinity;
-    for (const n of blueprint.nodes) {
-      if (n.x < minX) minX = n.x;
-      if (n.x > maxX) maxX = n.x;
-      if (n.y < minY) minY = n.y;
-      if (n.y > maxY) maxY = n.y;
-    }
-    const spanX = Math.max(4.0, maxX - minX);
-    const spanY = Math.max(2.6, maxY - minY);
-
-    const padX = Math.max(2.2, spanX * 0.28);
-    const padY = Math.max(1.8, spanY * 0.55);
-
-    const ppmX = this.width / (spanX + padX * 2);
-    const ppmY = this.height / (spanY + padY * 2);
-    const ppm = Math.max(24, Math.min(180, Math.min(ppmX, ppmY)));
-
-    this.camera.centerX = 0.5 * (minX + maxX);
-    this.camera.centerY = 0.5 * (minY + maxY) - (blueprint.experimentType === 'bridge' ? 0.1 : -0.1);
-    this.camera.pixelsPerMeter = ppm;
+  fitBlueprint(blueprint: LabBlueprint | null | undefined): void {
+    this.viewport.fitBlueprint(blueprint);
   }
 
-  worldToScreen(wx, wy) {
-    const sx = this.width * 0.5 + (wx - this.camera.centerX) * this.camera.pixelsPerMeter;
-    const sy = this.height * 0.5 - (wy - this.camera.centerY) * this.camera.pixelsPerMeter;
-    return { x: sx, y: sy };
+  worldToScreen(wx: number, wy: number): Point2D {
+    return this.viewport.worldToScreen(wx, wy);
   }
 
-  screenToWorld(sx, sy) {
-    const wx = this.camera.centerX + (sx - this.width * 0.5) / this.camera.pixelsPerMeter;
-    const wy = this.camera.centerY - (sy - this.height * 0.5) / this.camera.pixelsPerMeter;
-    return { x: wx, y: wy };
+  screenToWorld(sx: number, sy: number): Point2D {
+    return this.viewport.screenToWorld(sx, sy);
   }
 
-  render(state) {
+  render(state: RenderState): void {
     const {
       frameState,
       blueprint,
@@ -111,7 +120,7 @@ export class FemCanvasRenderer {
 
     this._drawGrid(ctx);
 
-    const nodeMap = new Map();
+    const nodeMap = new Map<string, NodeFrameState>();
     const nodes = frameState ? frameState.nodes : [];
     for (const n of nodes) nodeMap.set(n.id, n);
 
@@ -124,7 +133,7 @@ export class FemCanvasRenderer {
     }
 
     if (blueprint.experimentType === 'press') {
-      this._drawPressBed(ctx, frameState, blueprint);
+      this._drawPressBed(ctx, blueprint);
     }
 
     if (showUndeformed && members.length > 0) {
@@ -135,7 +144,7 @@ export class FemCanvasRenderer {
       this._drawGhostOverlay(ctx, baselineSnapshot, deformScale);
     }
 
-    // Draw fractured stubs behind intact members so live load paths stay crystal clear
+    // Draw fractured stubs behind intact members
     for (const m of members) {
       if (m.status !== 'fractured') continue;
       const n1 = nodeMap.get(m.n1);
@@ -166,7 +175,7 @@ export class FemCanvasRenderer {
       }
     }
 
-    // Bending Moment Diagram (BMD) translucent filled envelopes + Top 3 Peak Badges in 'moment' view!
+    // Bending Moment Diagram (BMD) translucent filled envelopes + Top 3 Peak Badges in 'moment' view
     if (viewMode === 'moment' && members.length > 0) {
       this._drawBendingMomentEnvelopes(ctx, members, nodeMap, deformScale);
     }
@@ -177,7 +186,6 @@ export class FemCanvasRenderer {
         const sp0 = this.worldToScreen(n.x0, n.y0);
         this._drawSupportSymbol(ctx, sp0.x, sp0.y, n.support);
       }
-      // Hide completely detached floating nodes unless hovered/selected
       const isHovered = hoveredItem?.type === 'node' && hoveredItem.id === n.id;
       const isSelected = selectedItem?.type === 'node' && selectedItem.id === n.id;
       if (n.detached && !isHovered && !isSelected) continue;
@@ -187,7 +195,7 @@ export class FemCanvasRenderer {
       this._drawNode(ctx, n, sp.x, sp.y, isHovered, isSelected, showIds);
     }
 
-    if (blueprint.experimentType === 'press') {
+    if (blueprint.experimentType === 'press' && frameState) {
       this._drawPressTopPlaten(ctx, frameState, blueprint, deformScale);
     }
 
@@ -206,14 +214,14 @@ export class FemCanvasRenderer {
     ctx.restore();
   }
 
-  _nodeVisualPos(n, deformScale) {
+  private _nodeVisualPos(n: NodeFrameState, deformScale: number): Point2D {
     return {
       x: n.x0 + n.ux * deformScale,
       y: n.y0 + n.uy * deformScale,
     };
   }
 
-  _drawGrid(ctx) {
+  private _drawGrid(ctx: CanvasRenderingContext2D): void {
     const ppm = this.camera.pixelsPerMeter;
     const minorStep = ppm > 55 ? 0.5 : 1.0;
     const majorStep = 2.0;
@@ -275,7 +283,11 @@ export class FemCanvasRenderer {
     }
   }
 
-  _drawUndeformedWireframe(ctx, members, nodeMap) {
+  private _drawUndeformedWireframe(
+    ctx: CanvasRenderingContext2D,
+    members: MemberFrameState[],
+    nodeMap: Map<string, NodeFrameState>
+  ): void {
     ctx.save();
     ctx.strokeStyle = 'rgba(148, 163, 184, 0.2)';
     ctx.lineWidth = 1.1;
@@ -294,9 +306,12 @@ export class FemCanvasRenderer {
     ctx.restore();
   }
 
-  _drawGhostOverlay(ctx, snapshot, deformScale) {
-    const gMap = new Map();
-    for (const n of snapshot.ghostNodes) gMap.set(n.id, n);
+  private _drawGhostOverlay(
+    ctx: CanvasRenderingContext2D,
+    snapshot: RunSnapshot,
+    deformScale: number
+  ): void {
+    const gMap = new Map(snapshot.ghostNodes.map((n) => [n.id, n]));
 
     ctx.save();
     ctx.strokeStyle = 'rgba(167, 139, 250, 0.65)';
@@ -316,12 +331,15 @@ export class FemCanvasRenderer {
     ctx.restore();
   }
 
-  /**
-   * Clean severed-stub rendering for fractured members:
-   * Draws two short broken stubs attached to the surviving ends with crisp red break marks
-   * and open air between them (no giant spiderweb dashed lines across the collapsed structure).
-   */
-  _drawFracturedStubs(ctx, m, n1, n2, deformScale, isHovered, isSelected) {
+  private _drawFracturedStubs(
+    ctx: CanvasRenderingContext2D,
+    m: MemberFrameState,
+    n1: NodeFrameState,
+    n2: NodeFrameState,
+    deformScale: number,
+    isHovered: boolean,
+    isSelected: boolean
+  ): void {
     const w1 = this._nodeVisualPos(n1, deformScale);
     const w2 = this._nodeVisualPos(n2, deformScale);
     const p1 = this.worldToScreen(w1.x, w1.y);
@@ -343,7 +361,7 @@ export class FemCanvasRenderer {
     ctx.save();
     ctx.lineCap = 'butt';
 
-    const drawStub = (origin, dirSign) => {
+    const drawStub = (origin: Point2D, dirSign: number): void => {
       const ex = origin.x + ux * stubPx * dirSign;
       const ey = origin.y + uy * stubPx * dirSign;
 
@@ -354,7 +372,6 @@ export class FemCanvasRenderer {
       ctx.lineTo(ex, ey);
       ctx.stroke();
 
-      // Jagged crimson fracture cut mark at stub tip
       ctx.strokeStyle = '#ef4444';
       ctx.lineWidth = 2.0;
       ctx.beginPath();
@@ -367,7 +384,6 @@ export class FemCanvasRenderer {
     if (!n1.detached) drawStub(p1, 1);
     if (!n2.detached) drawStub(p2, -1);
 
-    // Subtle red break cross if hovered/selected
     if (isHovered || isSelected) {
       const mx = 0.5 * (p1.x + p2.x);
       const my = 0.5 * (p1.y + p2.y);
@@ -384,13 +400,18 @@ export class FemCanvasRenderer {
     ctx.restore();
   }
 
-  /**
-   * Continuous Parabolic Tension-Only Cable / Rope renderer:
-   * - Uses exact normal sag f_perp = (w * L_rest * cos(theta) * L_curr) / (8 * T) seamlessly blended
-   *   with large-slack geometric sag (strictly 0 for vertical hangers; NO artificial 0.035*L floor, NO jump at stretch=0).
-   * - Smoothly cross-fades dashed slack overlay <-> solid braided tension cable by continuous tautness in [0, 1].
-   */
-  _drawCableMember(ctx, m, n1, n2, color, deformScale, isHovered, isSelected, showIds, showWarningGlow = true) {
+  private _drawCableMember(
+    ctx: CanvasRenderingContext2D,
+    m: MemberFrameState,
+    n1: NodeFrameState,
+    n2: NodeFrameState,
+    color: string,
+    deformScale: number,
+    isHovered: boolean,
+    isSelected: boolean,
+    showIds: boolean,
+    showWarningGlow = true
+  ): void {
     const w1 = this._nodeVisualPos(n1, deformScale);
     const w2 = this._nodeVisualPos(n2, deformScale);
     const p1 = this.worldToScreen(w1.x, w1.y);
@@ -400,7 +421,6 @@ export class FemCanvasRenderer {
     const isSlack = m.status === 'slack';
     const tautness = Math.max(0, Math.min(1, m.tautness !== undefined ? m.tautness : isSlack ? 0 : 1));
 
-    // Exact chord-normal downward unit vector n_down = (sgn(c)*s, -|c|), orthogonal to chord (c, s)
     const dx = w2.x - w1.x;
     const dy = w2.y - w1.y;
     const Lvis = Math.max(1e-4, Math.hypot(dx, dy));
@@ -410,7 +430,6 @@ export class FemCanvasRenderer {
     const nxDown = sgnC * s;
     const nyDown = -Math.abs(c);
 
-    // Exact physical normal sag f_perp (uses L_rest inside solver, zero artificial floor!)
     let sagWorld = 0;
     if (m.catenarySag !== undefined) {
       sagWorld = Math.max(0, m.catenarySag);
@@ -432,7 +451,7 @@ export class FemCanvasRenderer {
     ctx.save();
     ctx.lineCap = 'round';
 
-    const traceCable = () => {
+    const traceCable = (): void => {
       ctx.beginPath();
       ctx.moveTo(p1.x, p1.y);
       if (sagWorld > 1e-4) {
@@ -457,7 +476,6 @@ export class FemCanvasRenderer {
       ctx.stroke();
     }
 
-    // Continuous solid-to-dashed cross-fade by tautness in [0, 1] (zero binary jump!)
     ctx.strokeStyle = color;
     ctx.lineWidth = cableWidth;
     ctx.globalAlpha = 0.26 + 0.74 * tautness;
@@ -472,7 +490,6 @@ export class FemCanvasRenderer {
       ctx.setLineDash([]);
     }
 
-    // Braided highlight strand smoothly fades in as tension builds
     if (tautness > 0.04) {
       ctx.globalAlpha = tautness * 0.34;
       ctx.strokeStyle = '#ffffff';
@@ -504,10 +521,18 @@ export class FemCanvasRenderer {
     ctx.restore();
   }
 
-  /**
-   * Rigid 2D Euler-Bernoulli Frame Member renderer.
-   */
-  _drawRigidMember(ctx, m, n1, n2, color, deformScale, isHovered, isSelected, showIds, showWarningGlow = true) {
+  private _drawRigidMember(
+    ctx: CanvasRenderingContext2D,
+    m: MemberFrameState,
+    n1: NodeFrameState,
+    n2: NodeFrameState,
+    color: string,
+    deformScale: number,
+    isHovered: boolean,
+    isSelected: boolean,
+    showIds: boolean,
+    showWarningGlow = true
+  ): void {
     const baseWidth = Math.max(3.5, Math.min(13, (m.sizeMm / 100) * 6.4));
     const pts = this._sampleBeamCurve(n1, n2, deformScale, 12, m.status === 'buckled', m.interiorLoad, m.length0);
 
@@ -516,7 +541,6 @@ export class FemCanvasRenderer {
     ctx.lineJoin = 'round';
 
     const pulse = 0.5 + 0.5 * Math.sin(this.animPhase * 2.4);
-    // Strict active warning: ONLY glow when showWarningGlow is enabled AND carrying >=85% load or active plasticity!
     if (showWarningGlow && (m.warning || m.activePlastic || (m.status === 'buckled' && m.utilization >= 0.7))) {
       ctx.strokeStyle =
         m.utilization > 1.05
@@ -544,12 +568,10 @@ export class FemCanvasRenderer {
       this._strokePath(ctx, pts);
     }
 
-    // Main data-driven member color
     ctx.strokeStyle = color;
     ctx.lineWidth = baseWidth;
     this._strokePath(ctx, pts);
 
-    // Active yielding / buckling dashed core; subtle muted line if previously yielded & now unloaded
     if (m.activePlastic || m.status === 'buckled') {
       ctx.strokeStyle = '#fef08a';
       ctx.lineWidth = 1.6;
@@ -580,22 +602,22 @@ export class FemCanvasRenderer {
     ctx.restore();
   }
 
-  /**
-   * Accurate corotational Hermite beam curve without rubber-noodle distortion.
-   * Computes true local end rotations (rz - realChordRot) FIRST, then applies bounded visual magnification
-   * so large rigid-body rotations never bend straight beams into S-shaped spaghetti!
-   */
-  _sampleBeamCurve(n1, n2, deformScale, segments, isBuckled, interiorLoad = null, L0 = 1) {
-    // True (unmagnified) chord rotation
+  private _sampleBeamCurve(
+    n1: NodeFrameState,
+    n2: NodeFrameState,
+    deformScale: number,
+    segments: number,
+    isBuckled: boolean,
+    interiorLoad: MemberInteriorLoadView | null = null,
+    L0 = 1
+  ): Point2D[] {
     const phi0 = Math.atan2(n2.y0 - n1.y0, n2.x0 - n1.x0);
     const phiTrue = Math.atan2(n2.y - n1.y, n2.x - n1.x);
     const trueChordRot = Math.atan2(Math.sin(phiTrue - phi0), Math.cos(phiTrue - phi0));
 
-    // True local elastic/plastic end rotations relative to beam chord
     const localTh1 = Math.atan2(Math.sin(n1.rz - trueChordRot), Math.cos(n1.rz - trueChordRot));
     const localTh2 = Math.atan2(Math.sin(n2.rz - trueChordRot), Math.cos(n2.rz - trueChordRot));
 
-    // Magnified endpoints
     const x1 = n1.x0 + n1.ux * deformScale;
     const y1 = n1.y0 + n1.uy * deformScale;
     const x2 = n2.x0 + n2.ux * deformScale;
@@ -609,13 +631,10 @@ export class FemCanvasRenderer {
     const nx = -uy;
     const ny = ux;
 
-    // Strict curvature clamp so rigid members never bend like rubber noodles even at high magnification
     const maxAngle = 0.28;
     const th1 = Math.max(-maxAngle, Math.min(maxAngle, localTh1 * Math.min(deformScale, 15)));
     const th2 = Math.max(-maxAngle, Math.min(maxAngle, localTh2 * Math.min(deformScale, 15)));
 
-    // Compute raw transverse deflections first, then uniformly scale the ENTIRE curve if peak exceeds cap
-    // so large magnified bows stay 100% smooth C^2 curves (never flat-bottomed clipped trapezoids!)
     const rawV = new Float64Array(segments + 1);
     let maxAbsV = 0;
     for (let i = 0; i <= segments; i++) {
@@ -649,7 +668,7 @@ export class FemCanvasRenderer {
     const maxAllowedBow = 0.14 * L;
     const bowScale = maxAbsV > maxAllowedBow ? maxAllowedBow / maxAbsV : 1.0;
 
-    const pts = [];
+    const pts: Point2D[] = [];
     for (let i = 0; i <= segments; i++) {
       const xi = i / segments;
       const vTrans = rawV[i] * bowScale;
@@ -660,7 +679,7 @@ export class FemCanvasRenderer {
     return pts;
   }
 
-  _strokePath(ctx, pts) {
+  private _strokePath(ctx: CanvasRenderingContext2D, pts: Point2D[]): void {
     ctx.beginPath();
     ctx.moveTo(pts[0].x, pts[0].y);
     for (let i = 1; i < pts.length; i++) {
@@ -669,13 +688,12 @@ export class FemCanvasRenderer {
     ctx.stroke();
   }
 
-  /**
-   * Bending Moment Diagram (BMD) filled envelopes drawn on the TENSION side of every bending member:
-   * - Filters <5% My micro-noise
-   * - Skips zero-bending cables and pure pin-pin truss bars (with no interior load)
-   * - Annotates Top 3 peak bending moment values (kN*m) with clean lightweight callout badges
-   */
-  _drawBendingMomentEnvelopes(ctx, members, nodeMap, deformScale) {
+  private _drawBendingMomentEnvelopes(
+    ctx: CanvasRenderingContext2D,
+    members: MemberFrameState[],
+    nodeMap: Map<string, NodeFrameState>,
+    deformScale: number
+  ): void {
     let globalMaxM = 0;
     for (const m of members) {
       if (m.status === 'fractured' || m.tensionOnly) continue;
@@ -684,17 +702,15 @@ export class FemCanvasRenderer {
     }
     if (globalMaxM < 500) return;
 
-    // Normalize max envelope height visually to ~1.15m in world units (clamped cleanly in pixels)
     const maxWorldHeight = Math.min(1.4, Math.max(0.55, 68 / Math.max(20, this.camera.pixelsPerMeter)));
     const mToWorld = maxWorldHeight / globalMaxM;
 
-    const peakCandidates = [];
+    const peakCandidates: PeakCandidate[] = [];
     const samples = 14;
 
     ctx.save();
     for (const m of members) {
       if (m.status === 'fractured' || m.tensionOnly) continue;
-      // Pure pin-pin strut with no interior load carries strictly zero moment -> skip envelope
       if (m.hinge1 && m.hinge2 && !m.interiorLoad) continue;
       if ((m.bendingUtilization || 0) < 0.05) continue;
 
@@ -711,16 +727,13 @@ export class FemCanvasRenderer {
       const L = Math.max(1e-4, Math.hypot(dx, dy));
       const ux = dx / L;
       const uy = dy / L;
-      // Local +n normal (-uy, ux); structural tension-side convention draws positive sagging M toward -n!
       const nx = -uy;
       const ny = ux;
 
-      // Exact bending moment diagram M_diag(xi):
-      // M_diag(0) = -moment1, M_diag(1) = +moment2, plus interior point-load triangle if present
       const mStart = -m.moment1;
       const mEnd = +m.moment2;
       const il = m.interiorLoad;
-      const evalM = (xi) => {
+      const evalM = (xi: number): number => {
         let val = (1 - xi) * mStart + xi * mEnd;
         if (il) {
           const a = il.xi;
@@ -730,25 +743,23 @@ export class FemCanvasRenderer {
         return val;
       };
 
-      // Build ordered parameter list including exact interior load point a so peak kink is sharp
-      const tList = [];
+      const tList: number[] = [];
       for (let i = 0; i <= samples; i++) tList.push(i / samples);
       if (il && il.xi > 0.02 && il.xi < 0.98) {
         tList.push(il.xi);
         tList.sort((a, b) => a - b);
       }
 
-      const basePts = [];
-      const envPts = [];
+      const basePts: Point2D[] = [];
+      const envPts: Point2D[] = [];
       let localBestAbs = 0;
-      let localBestPt = null;
+      let localBestPt: { sx: number; sy: number; wx: number; wy: number; memberId: string } | null = null;
       let localBestVal = 0;
 
       for (const xi of tList) {
         const mVal = evalM(xi);
         const bx = x1 + ux * (xi * L);
         const by = y1 + uy * (xi * L);
-        // Tension side offset: -n * (mVal * mToWorld)
         const off = -mVal * mToWorld;
         const ex = bx + nx * off;
         const ey = by + ny * off;
@@ -768,7 +779,6 @@ export class FemCanvasRenderer {
       const fillCol = getMomentColorAlpha(ratio, 0.28);
       const strokeCol = getMomentColorAlpha(ratio, 0.85);
 
-      // Fill polygon between beam centerline and BMD envelope curve
       ctx.beginPath();
       ctx.moveTo(basePts[0].x, basePts[0].y);
       for (let i = 0; i < envPts.length; i++) {
@@ -781,7 +791,6 @@ export class FemCanvasRenderer {
       ctx.fillStyle = fillCol;
       ctx.fill();
 
-      // Subtle engineering ordinate hatch lines perpendicular to beam
       ctx.strokeStyle = getMomentColorAlpha(ratio, 0.42);
       ctx.lineWidth = 1;
       ctx.beginPath();
@@ -791,7 +800,6 @@ export class FemCanvasRenderer {
       }
       ctx.stroke();
 
-      // Crisp envelope crest outline
       ctx.strokeStyle = strokeCol;
       ctx.lineWidth = 1.7;
       ctx.beginPath();
@@ -811,9 +819,8 @@ export class FemCanvasRenderer {
       }
     }
 
-    // Deduplicate nearby peaks (e.g., both sides of the same rigid joint) and show Top 3 callout badges
     peakCandidates.sort((a, b) => b.absM - a.absM);
-    const topPeaks = [];
+    const topPeaks: PeakCandidate[] = [];
     for (const c of peakCandidates) {
       const tooClose = topPeaks.some((p) => Math.hypot(p.wx - c.wx, p.wy - c.wy) < 0.45);
       if (!tooClose) {
@@ -840,7 +847,6 @@ export class FemCanvasRenderer {
       ctx.fillStyle = p.ratio >= 0.85 ? '#fde68a' : '#e0f2fe';
       ctx.fillText(tag, bx, by);
 
-      // Anchor dot on peak crest
       ctx.beginPath();
       ctx.arc(p.sx, p.sy, 3.2, 0, Math.PI * 2);
       ctx.fillStyle = p.ratio >= 0.85 ? '#f97316' : '#38bdf8';
@@ -850,7 +856,15 @@ export class FemCanvasRenderer {
     ctx.restore();
   }
 
-  _drawNode(ctx, n, sx, sy, isHovered, isSelected, showIds) {
+  private _drawNode(
+    ctx: CanvasRenderingContext2D,
+    n: NodeFrameState,
+    sx: number,
+    sy: number,
+    isHovered: boolean,
+    isSelected: boolean,
+    showIds: boolean
+  ): void {
     ctx.save();
     const isHinge = n.jointType === 'hinge';
     const r = isHovered || isSelected ? 7.0 : isHinge ? 5.6 : 4.5;
@@ -858,7 +872,6 @@ export class FemCanvasRenderer {
     ctx.arc(sx, sy, r, 0, Math.PI * 2);
 
     if (isHinge) {
-      // Classic engineering hollow pin-hinge symbol!
       ctx.fillStyle = '#0b1017';
       ctx.fill();
       ctx.lineWidth = isHovered || isSelected ? 2.6 : 2.1;
@@ -882,7 +895,12 @@ export class FemCanvasRenderer {
     ctx.restore();
   }
 
-  _drawSupportSymbol(ctx, sx, sy, type) {
+  private _drawSupportSymbol(
+    ctx: CanvasRenderingContext2D,
+    sx: number,
+    sy: number,
+    type: SupportType
+  ): void {
     ctx.save();
     ctx.strokeStyle = '#38bdf8';
     ctx.fillStyle = 'rgba(56, 189, 248, 0.16)';
@@ -919,7 +937,12 @@ export class FemCanvasRenderer {
     ctx.restore();
   }
 
-  _drawGroundHatch(ctx, cx, y, halfW) {
+  private _drawGroundHatch(
+    ctx: CanvasRenderingContext2D,
+    cx: number,
+    y: number,
+    halfW: number
+  ): void {
     ctx.beginPath();
     ctx.moveTo(cx - halfW, y);
     ctx.lineTo(cx + halfW, y);
@@ -930,8 +953,13 @@ export class FemCanvasRenderer {
     ctx.stroke();
   }
 
-  _drawBridgeLoad(ctx, frameState, deformScale) {
+  private _drawBridgeLoad(
+    ctx: CanvasRenderingContext2D,
+    frameState: SimulationFrameState,
+    deformScale: number
+  ): void {
     const b = frameState.bridgeState;
+    if (!b) return;
     const deckY = this._interpolateDeckVisualY(frameState, b.loadX, deformScale);
     const sp = this.worldToScreen(b.loadX, deckY);
 
@@ -981,8 +1009,12 @@ export class FemCanvasRenderer {
     ctx.restore();
   }
 
-  _interpolateDeckVisualY(frameState, loadX, deformScale) {
-    const nodeMap = new Map();
+  _interpolateDeckVisualY(
+    frameState: SimulationFrameState,
+    loadX: number,
+    deformScale: number
+  ): number {
+    const nodeMap = new Map<string, NodeFrameState>();
     for (const n of frameState.nodes) nodeMap.set(n.id, n);
 
     for (const pass of [true, false]) {
@@ -1002,8 +1034,7 @@ export class FemCanvasRenderer {
           const xi = Math.max(0, Math.min(1, (loadX - left.x0) / (right.x0 - left.x0)));
           const yL = left.y0 + left.uy * deformScale;
           const yR = right.y0 + right.uy * deformScale;
-          let yVis = yL * (1 - xi) + yR * xi;
-          // Evaluate exact same smooth-scaled transverse curve so truck wheels stay seated on beam!
+          const yVis = yL * (1 - xi) + yR * xi;
           const L = Math.hypot(
             (right.x0 + right.ux * deformScale) - (left.x0 + left.ux * deformScale),
             yR - yL
@@ -1013,7 +1044,7 @@ export class FemCanvasRenderer {
           const trueChordRot = Math.atan2(Math.sin(phiTrue - phi0), Math.cos(phiTrue - phi0));
           const th1 = Math.max(-0.28, Math.min(0.28, Math.atan2(Math.sin(left.rz - trueChordRot), Math.cos(left.rz - trueChordRot)) * Math.min(deformScale, 15)));
           const th2 = Math.max(-0.28, Math.min(0.28, Math.atan2(Math.sin(right.rz - trueChordRot), Math.cos(right.rz - trueChordRot)) * Math.min(deformScale, 15)));
-          const evalV = (t) => {
+          const evalV = (t: number): number => {
             let v = (t * (1 - t) * (1 - t) * th1 - t * t * (1 - t) * th2) * L;
             if (m.interiorLoad && m.interiorLoad.EI > 1) {
               const a = n1.x0 <= n2.x0 ? m.interiorLoad.xi : 1 - m.interiorLoad.xi;
@@ -1036,7 +1067,7 @@ export class FemCanvasRenderer {
     return 0;
   }
 
-  _drawPressBed(ctx, frameState, blueprint) {
+  private _drawPressBed(ctx: CanvasRenderingContext2D, blueprint: LabBlueprint): void {
     let minX = 0;
     let maxX = 4;
     if (blueprint.nodes.length > 0) {
@@ -1060,8 +1091,13 @@ export class FemCanvasRenderer {
     ctx.restore();
   }
 
-  _drawPressTopPlaten(ctx, frameState, blueprint, deformScale) {
-    const p = frameState?.pressState;
+  private _drawPressTopPlaten(
+    ctx: CanvasRenderingContext2D,
+    frameState: SimulationFrameState,
+    blueprint: LabBlueprint,
+    deformScale: number
+  ): void {
+    const p = frameState.pressState;
     if (!p) return;
 
     let minX = 0;
@@ -1119,7 +1155,7 @@ export class FemCanvasRenderer {
     ctx.restore();
   }
 
-  _drawSupportReactions(ctx, nodes) {
+  private _drawSupportReactions(ctx: CanvasRenderingContext2D, nodes: NodeFrameState[]): void {
     let maxR = 1;
     for (const n of nodes) {
       if (n.support && n.support !== 'none') {
@@ -1183,12 +1219,16 @@ export class FemCanvasRenderer {
     ctx.restore();
   }
 
-  _drawEditorPreview(ctx, preview, nodeMap, members, deformScale) {
+  private _drawEditorPreview(
+    ctx: CanvasRenderingContext2D,
+    preview: EditorPreview,
+    nodeMap: Map<string, NodeFrameState>,
+    members: MemberFrameState[],
+    deformScale: number
+  ): void {
     ctx.save();
 
-    // 0A. Ghost Blueprint Stamp / Interactive Axis Mirror / Two-Point Arc Preview!
     if (preview.ghostNodes && preview.ghostMembers) {
-      // Optional vertical dashed symmetry axis for Core Flow B (Axis Mirror)
       if (preview.mirrorAxisX !== undefined && preview.mirrorAxisX !== null) {
         const axScreen = this.worldToScreen(preview.mirrorAxisX, 0).x;
         ctx.strokeStyle = '#22d3ee';
@@ -1214,10 +1254,8 @@ export class FemCanvasRenderer {
         ctx.fillText(tag, axScreen, 73);
       }
 
-      const gMap = new Map();
-      for (const gn of preview.ghostNodes) gMap.set(gn.localId, gn);
+      const gMap = new Map(preview.ghostNodes.map((gn) => [gn.localId, gn]));
 
-      // Translucent bright cyan ghost members
       ctx.strokeStyle = 'rgba(34, 211, 238, 0.85)';
       ctx.lineWidth = 3.2;
       ctx.setLineDash([6, 4]);
@@ -1234,7 +1272,6 @@ export class FemCanvasRenderer {
       ctx.stroke();
       ctx.setLineDash([]);
 
-      // Ghost nodes + Auto-Weld magnetic match double rings!
       const weldSet = new Set(preview.weldLocalIds || []);
       for (const gn of preview.ghostNodes) {
         const sp = this.worldToScreen(gn.x, gn.y);
@@ -1273,7 +1310,6 @@ export class FemCanvasRenderer {
       return;
     }
 
-    // 0B. Two-Point Arc Stage 1 preview (Start point A picked, waiting for End point B)
     if (preview.arcP1 && !preview.arcP2 && preview.cursorWorld) {
       const p1 = this.worldToScreen(preview.arcP1.x, preview.arcP1.y);
       const p2 = this.worldToScreen(preview.cursorWorld.x, preview.cursorWorld.y);
@@ -1299,7 +1335,6 @@ export class FemCanvasRenderer {
       return;
     }
 
-    // 0. Box-select marquee rectangle (replace / add / subtract)
     if (preview.marquee) {
       const { x1, y1, x2, y2, mode } = preview.marquee;
       const rx = Math.min(x1, x2);
@@ -1332,12 +1367,10 @@ export class FemCanvasRenderer {
       return;
     }
 
-    // 1. Live connected-member lengths & coordinate HUD while dragging a node!
     if (preview.draggingNodeId) {
       const dn = nodeMap.get(preview.draggingNodeId);
       if (dn) {
         const dsp = this.worldToScreen(dn.x0, dn.y0);
-        // Dragging highlight ring
         ctx.strokeStyle = '#38bdf8';
         ctx.lineWidth = 2.2;
         ctx.beginPath();
@@ -1349,7 +1382,6 @@ export class FemCanvasRenderer {
         ctx.textAlign = 'left';
         ctx.fillText(`${dn.id} (${dn.x0.toFixed(2)}, ${dn.y0.toFixed(2)}) m`, dsp.x + 15, dsp.y - 10);
 
-        // Live length badge on every connected member moving with this node
         for (const m of members) {
           if (m.n1 !== dn.id && m.n2 !== dn.id) continue;
           const other = nodeMap.get(m.n1 === dn.id ? m.n2 : m.n1);
@@ -1375,7 +1407,6 @@ export class FemCanvasRenderer {
       return;
     }
 
-    // 2. Magnetic snap halo on existing node OR split-member indicator
     if (preview.cursorWorld) {
       const sp = this.worldToScreen(preview.cursorWorld.x, preview.cursorWorld.y);
       const isSnap = Boolean(preview.snapTargetNodeId);
@@ -1398,14 +1429,12 @@ export class FemCanvasRenderer {
       ctx.fillText(coordTag, sp.x + 12, sp.y - 9);
     }
 
-    // 3. Continuous member rubberband with live Length & Angle readout
     if (preview.pendingNodeId && preview.cursorWorld) {
       const startNode = nodeMap.get(preview.pendingNodeId);
       if (startNode) {
         const p1 = this.worldToScreen(startNode.x0 + startNode.ux * deformScale, startNode.y0 + startNode.uy * deformScale);
         const p2 = this.worldToScreen(preview.cursorWorld.x, preview.cursorWorld.y);
 
-        // Active chain origin glow ring
         ctx.strokeStyle = '#34d399';
         ctx.lineWidth = 2;
         ctx.beginPath();
@@ -1441,116 +1470,38 @@ export class FemCanvasRenderer {
     ctx.restore();
   }
 
-  hitTest(sx, sy, frameState, deformScale) {
-    if (!frameState) return null;
-
-    if (frameState.bridgeState) {
-      const deckY = this._interpolateDeckVisualY(frameState, frameState.bridgeState.loadX, deformScale);
-      const lsp = this.worldToScreen(frameState.bridgeState.loadX, deckY);
-      if (Math.abs(sx - lsp.x) <= 24 && sy >= lsp.y - 68 && sy <= lsp.y + 8) {
-        return { type: 'bridge-load', id: 'LOAD' };
-      }
-    }
-
-    let bestNode = null;
-    let bestNodeDist = 13;
-    const nodeMap = new Map();
-    for (const n of frameState.nodes) {
-      nodeMap.set(n.id, n);
-      if (n.detached) continue;
-      const sp = this.worldToScreen(n.x0 + n.ux * deformScale, n.y0 + n.uy * deformScale);
-      const d = Math.hypot(sx - sp.x, sy - sp.y);
-      if (d < bestNodeDist) {
-        bestNodeDist = d;
-        bestNode = n;
-      }
-    }
-    if (bestNode) return { type: 'node', id: bestNode.id };
-
-    let bestMember = null;
-    let bestMemDist = 10;
-    for (const m of frameState.members) {
-      const n1 = nodeMap.get(m.n1);
-      const n2 = nodeMap.get(m.n2);
-      if (!n1 || !n2) continue;
-      const p1 = this.worldToScreen(n1.x0 + n1.ux * deformScale, n1.y0 + n1.uy * deformScale);
-      const p2 = this.worldToScreen(n2.x0 + n2.ux * deformScale, n2.y0 + n2.uy * deformScale);
-      const d = pointToSegmentDist(sx, sy, p1.x, p1.y, p2.x, p2.y);
-      if (d < bestMemDist) {
-        bestMemDist = d;
-        bestMember = m;
-      }
-    }
-    if (bestMember) return { type: 'member', id: bestMember.id };
-
-    return null;
+  hitTest(
+    sx: number,
+    sy: number,
+    frameState: SimulationFrameState | null,
+    deformScale: number
+  ): HitTarget | null {
+    return hitTestFrame(
+      sx,
+      sy,
+      frameState,
+      deformScale,
+      (wx, wy) => this.worldToScreen(wx, wy),
+      (fs, lx, ds) => this._interpolateDeckVisualY(fs, lx, ds)
+    );
   }
 
-  /**
-   * Return all member IDs intersecting a screen-space box selection rectangle.
-   */
-  hitTestMembersInBox(x1, y1, x2, y2, frameState, deformScale) {
-    if (!frameState) return [];
-    const minX = Math.min(x1, x2);
-    const maxX = Math.max(x1, x2);
-    const minY = Math.min(y1, y2);
-    const maxY = Math.max(y1, y2);
-    if (maxX - minX < 3 && maxY - minY < 3) return [];
-
-    const nodeMap = new Map();
-    for (const n of frameState.nodes) nodeMap.set(n.id, n);
-
-    const hits = [];
-    for (const m of frameState.members) {
-      const n1 = nodeMap.get(m.n1);
-      const n2 = nodeMap.get(m.n2);
-      if (!n1 || !n2) continue;
-      const p1 = this.worldToScreen(n1.x0 + n1.ux * deformScale, n1.y0 + n1.uy * deformScale);
-      const p2 = this.worldToScreen(n2.x0 + n2.ux * deformScale, n2.y0 + n2.uy * deformScale);
-      if (segmentIntersectsRect(p1.x, p1.y, p2.x, p2.y, minX, minY, maxX, maxY)) {
-        hits.push(m.id);
-      }
-    }
-    return hits;
+  hitTestMembersInBox(
+    x1: number,
+    y1: number,
+    x2: number,
+    y2: number,
+    frameState: SimulationFrameState | null,
+    deformScale: number
+  ): string[] {
+    return hitTestMembersInBox(
+      x1,
+      y1,
+      x2,
+      y2,
+      frameState,
+      deformScale,
+      (wx, wy) => this.worldToScreen(wx, wy)
+    );
   }
-}
-
-function segmentIntersectsRect(x1, y1, x2, y2, minX, minY, maxX, maxY) {
-  const inside = (x, y) => x >= minX && x <= maxX && y >= minY && y <= maxY;
-  if (inside(x1, y1) || inside(x2, y2) || inside(0.5 * (x1 + x2), 0.5 * (y1 + y2))) return true;
-  // Liang-Barsky clipping check for segment crossing rectangle interior
-  const dx = x2 - x1;
-  const dy = y2 - y1;
-  let t0 = 0;
-  let t1 = 1;
-  const checks = [
-    [-dx, x1 - minX],
-    [dx, maxX - x1],
-    [-dy, y1 - minY],
-    [dy, maxY - y1],
-  ];
-  for (const [p, q] of checks) {
-    if (Math.abs(p) < 1e-9) {
-      if (q < 0) return false;
-    } else {
-      const r = q / p;
-      if (p < 0) {
-        if (r > t1) return false;
-        if (r > t0) t0 = r;
-      } else {
-        if (r < t0) return false;
-        if (r < t1) t1 = r;
-      }
-    }
-  }
-  return t0 <= t1;
-}
-
-function pointToSegmentDist(px, py, x1, y1, x2, y2) {
-  const dx = x2 - x1;
-  const dy = y2 - y1;
-  const lenSq = dx * dx + dy * dy;
-  if (lenSq < 1e-6) return Math.hypot(px - x1, py - y1);
-  const t = Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / lenSq));
-  return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
 }

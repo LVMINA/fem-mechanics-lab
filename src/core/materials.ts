@@ -1,9 +1,39 @@
 /**
- * Material Library for FE-Lab (SI Units: Pa, kg/m^3)
+ * Material Library for FE-Lab (SI Units: Pa, kg/m^3). Pure TypeScript — ZERO Vue imports.
  * Includes rigid structural materials (ductile & brittle) AND flexible tension-only cables/ropes.
  */
 
-export const MATERIALS = {
+export type MaterialBehavior = 'ductile' | 'brittle';
+export type SectionProfile = 'cable' | 'ibeam' | 'square';
+
+export interface MaterialDef {
+  id: string;
+  name: string;
+  shortName: string;
+  behavior: MaterialBehavior;
+  tensionOnly: boolean;
+  zeroBending: boolean;
+  youngsModulus: number;
+  yieldTension: number;
+  yieldCompression: number;
+  density: number;
+  hardeningRatio: number;
+  fractureDuctility: number;
+  postBucklingRatio: number;
+  description: string;
+}
+
+export interface SectionProps {
+  d: number;
+  height?: number;
+  profile: SectionProfile;
+  area: number;
+  inertia: number;
+  sectionModulus: number;
+  radiusOfGyration: number;
+}
+
+export const MATERIALS: Record<string, MaterialDef> = {
   steel: {
     id: 'steel',
     name: '低碳结构钢 (韧性刚性)',
@@ -102,10 +132,13 @@ export const MATERIALS = {
   },
 };
 
-export const MATERIAL_LIST = Object.values(MATERIALS);
+export const MATERIAL_LIST: MaterialDef[] = Object.values(MATERIALS);
 
-export function getMaterial(id) {
-  return MATERIALS[id] || MATERIALS.steel;
+export function getMaterial(id: string | undefined | null): MaterialDef {
+  if (id && id in MATERIALS) {
+    return MATERIALS[id];
+  }
+  return MATERIALS.steel;
 }
 
 /**
@@ -116,11 +149,12 @@ export function getMaterial(id) {
  *   I = 1.636*d^4 (~19.6x stiffer in bending) and S = 1.023*d^3 (~6.1x higher bending capacity)
  *   without bloating axial area A or dead weight!
  * - Standard truss/frame members: solid square section A = d^2, I = d^4/12, S = d^3/6.
- * @param {number} sizeMm
- * @param {boolean} isCable
- * @param {boolean} isDeck
  */
-export function computeSectionProps(sizeMm, isCable = false, isDeck = false) {
+export function computeSectionProps(
+  sizeMm: number,
+  isCable = false,
+  isDeck = false
+): SectionProps {
   const d = Math.max(12, Math.min(400, Number(sizeMm) || 85)) / 1000; // meters
   if (isCable) {
     const area = Math.PI * (d * 0.5) * (d * 0.5);

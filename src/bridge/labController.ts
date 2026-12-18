@@ -1,18 +1,33 @@
 import { markRaw } from 'vue';
-import { FrameFemBackend } from '../core/fem/index.js';
-import { FemCanvasRenderer } from '../core/canvas/index.js';
-import { IndustrialDropHammerBackendStub } from '../solvers/continuumRoadmap.js';
-import { EXPERIMENT_STATIONS } from '../experiments/experimentTypes.js';
-import { getDefaultPreset, getPresetById } from '../experiments/presets.js';
-import { getMaterial, computeSectionProps } from '../core/materials.js';
+import {
+  FrameFemBackend,
+  IndustrialDropHammerBackendStub,
+} from '../core/fem/index';
+import type { DisclosureInfo } from '../core/backendInterface';
+import {
+  CanvasEditorController,
+  FemCanvasRenderer,
+  getMemberDisplayColor,
+  type EditorPreview,
+  type SelectionTarget,
+} from '../core/canvas/index';
+import {
+  EXPERIMENT_STATIONS,
+  type ExperimentStationDef,
+} from '../experiments/experimentTypes';
+import { getDefaultPreset, getPresetById } from '../experiments/presets';
+import { getMaterial, computeSectionProps } from '../core/materials';
 import {
   createEmptyBlueprint,
   deepClone,
   extractSelectionSubgraph,
-} from '../core/blueprint.js';
-import { captureRunSnapshot, computeComparisonDiff } from '../core/snapshot.js';
-import { getMemberDisplayColor } from '../ui/colormaps.js';
-import { CanvasEditorController } from '../ui/editorController.js';
+  type SelectionSubgraph,
+} from '../core/blueprint';
+import {
+  captureRunSnapshot,
+  computeComparisonDiff,
+  type RunSnapshot,
+} from '../core/snapshot';
 import { BlueprintHistoryStack } from '../core/history';
 import {
   createSaveEnvelope,
@@ -62,11 +77,6 @@ export interface LabBridgeHooks {
   onCloseModals?: () => void;
 }
 
-interface HitTarget {
-  type: 'member' | 'node';
-  id: string;
-}
-
 function isEditableElement(el: Element | EventTarget | null): boolean {
   if (!el || !(el instanceof HTMLElement)) return false;
   const tag = el.tagName;
@@ -86,10 +96,10 @@ function isEditableElement(el: Element | EventTarget | null): boolean {
  *   snapshots on discrete user actions (pause, step, reset, hover/select, snapshot A).
  */
 class LabController {
-  private backend: any = markRaw(new FrameFemBackend());
+  private backend: FrameFemBackend = markRaw(new FrameFemBackend());
   private history: BlueprintHistoryStack<LabBlueprint> = markRaw(new BlueprintHistoryStack<LabBlueprint>(50));
-  private renderer: any = null;
-  private editor: any = null;
+  private renderer: FemCanvasRenderer | null = null;
+  private editor: CanvasEditorController | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private canvasEl: HTMLCanvasElement | null = null;
   private hooks: LabBridgeHooks | null = null;
@@ -112,12 +122,12 @@ class LabController {
   private showWarningGlow = true;
 
   // Interaction & editing state (non-reactive raw)
-  private hoveredItem: HitTarget | null = null;
-  private selectedItem: HitTarget | null = null;
+  private hoveredItem: SelectionTarget | null = null;
+  private selectedItem: SelectionTarget | null = null;
   private selectedMemberIds = new Set<string>();
-  private clipboardSubgraph: any = null;
-  private editorPreview: any = null;
-  private baselineSnapshot: any = null;
+  private clipboardSubgraph: SelectionSubgraph | null = null;
+  private editorPreview: EditorPreview | null = null;
+  private baselineSnapshot: RunSnapshot | null = null;
   private pendingSliderSnapshot: LabBlueprint | null = null;
   private modalBlocked = false;
 
@@ -157,7 +167,7 @@ class LabController {
           isEditAllowed: this.simPhase === 'editing',
         }),
         getNewMemberDefaults: () => ({ ...this.newMemberDefaults }),
-        onHover: (hit: HitTarget | null) => {
+        onHover: (hit: SelectionTarget | null) => {
           const prevKey = this.hoveredItem ? `${this.hoveredItem.type}:${this.hoveredItem.id}` : '';
           const nextKey = hit ? `${hit.type}:${hit.id}` : '';
           this.hoveredItem = hit;
@@ -165,7 +175,7 @@ class LabController {
             this.pushTelemetryNow();
           }
         },
-        onSelect: (sel: HitTarget | null, mode: 'replace' | 'toggle' | 'subtract' = 'replace') => {
+        onSelect: (sel: SelectionTarget | null, mode: 'replace' | 'toggle' | 'subtract' = 'replace') => {
           if (sel?.type === 'member') {
             if (mode === 'toggle') {
               if (this.selectedMemberIds.has(sel.id)) {
@@ -213,7 +223,7 @@ class LabController {
           }
         },
         onToast: (msg: string) => this._showToast(msg),
-        onPreviewChange: (prev: any) => {
+        onPreviewChange: (prev: EditorPreview | null) => {
           this.editorPreview = prev;
           this.pushEditorState();
         },
@@ -222,13 +232,13 @@ class LabController {
           this.resetToBlueprint(false);
           this._showToast('已自动重置至初始蓝图，可以继续编辑结构');
         },
-        onMutateBlueprint: (mutator: (bp: LabBlueprint) => any) => {
+        onMutateBlueprint: (mutator) => {
           const before = deepClone(this.blueprint);
           const result = mutator(this.blueprint);
           if (result === null) return;
           this.history.push(before);
           if (result && 'select' in result) {
-            this.selectedItem = result.select;
+            this.selectedItem = result.select ?? null;
             this.selectedMemberIds =
               result.select?.type === 'member' ? new Set([result.select.id]) : new Set();
           }
@@ -439,7 +449,7 @@ class LabController {
   // --- Station, Blueprint & Template Actions ---
 
   switchStation(stationId: string): void {
-    const station = EXPERIMENT_STATIONS.find((s: any) => s.id === stationId);
+    const station = EXPERIMENT_STATIONS.find((s) => s.id === stationId);
     if (!station) return;
     if (station.status === 'roadmap') {
       this.hooks?.onOpenRoadmap?.(stationId);
@@ -1076,12 +1086,12 @@ class LabController {
 
   // --- Disclosure & Roadmap Metadata ---
 
-  getDisclosureData(): any {
+  getDisclosureData(): DisclosureInfo {
     return this.backend.getDisclosure();
   }
 
-  getRoadmapInfo(stationId: string): { station: any; dropHammerDisclosure: any } | null {
-    const station = EXPERIMENT_STATIONS.find((s: any) => s.id === stationId);
+  getRoadmapInfo(stationId: string): { station: ExperimentStationDef; dropHammerDisclosure: DisclosureInfo } | null {
+    const station = EXPERIMENT_STATIONS.find((s) => s.id === stationId);
     if (!station) return null;
     const stub = new IndustrialDropHammerBackendStub();
     return {
@@ -1243,11 +1253,10 @@ class LabController {
 
       pressSpeedMmS: cfg.pressSpeedMmS !== undefined ? Number(cfg.pressSpeedMmS) : 10,
       maxStrokeMm: cfg.maxStrokeMm !== undefined ? Number(cfg.maxStrokeMm) : 140,
-      manualStrokeMm:
-        this.backend.getFrameState()?.pressState?.manualStroke !== null &&
-        this.backend.getFrameState()?.pressState?.manualStroke !== undefined
-          ? this.backend.getFrameState().pressState.manualStroke * 1000
-          : null,
+      manualStrokeMm: (() => {
+        const ms = this.backend.getFrameState()?.pressState?.manualStroke;
+        return ms !== null && ms !== undefined ? ms * 1000 : null;
+      })(),
     };
 
     this.hooks.onEditorSync(payload);
@@ -1273,7 +1282,7 @@ class LabController {
     if (target) {
       inspectorModeTag = this.hoveredItem ? `悬停 ${target.id}` : `已选 ${target.id}`;
       if (target.type === 'member') {
-        const m = st.members.find((x: any) => x.id === target.id);
+        const m = st.members.find((x) => x.id === target.id);
         if (m) {
           const mat = getMaterial(m.materialId);
           const sec = computeSectionProps(m.sizeMm, m.tensionOnly, m.isDeck);
@@ -1328,7 +1337,7 @@ class LabController {
           };
         }
       } else if (target.type === 'node') {
-        const n = st.nodes.find((x: any) => x.id === target.id);
+        const n = st.nodes.find((x) => x.id === target.id);
         if (n) {
           let nodePeakM = 0;
           let nodeMaxBendPct = 0;
@@ -1404,7 +1413,7 @@ class LabController {
             leftReactionKn: rawDiff.deltas.leftReactionKn,
             rightReactionKn: rawDiff.deltas.rightReactionKn,
           },
-          topShifts: rawDiff.topShifts.map((s: any) => ({
+          topShifts: rawDiff.topShifts.map((s) => ({
             id: s.id,
             prevUtil: s.prevUtil,
             currUtil: s.currUtil,
@@ -1418,14 +1427,14 @@ class LabController {
           strokeMm: st.pressState.stroke * 1000,
           maxStrokeMm: st.pressState.maxStroke * 1000,
           totalForceKn: st.pressState.totalForce / 1000,
-          history: st.pressState.history.map((p: any) => ({ stroke: p.stroke, force: p.force })),
+          history: st.pressState.history.map((p) => ({ stroke: p.stroke, force: p.force })),
         }
       : null;
 
     const events: FailureEventTelemetry[] = (st.events || [])
       .slice()
       .reverse()
-      .map((e: any) => ({
+      .map((e) => ({
         id: e.id,
         memberId: e.memberId,
         severity: e.severity,
@@ -1450,7 +1459,7 @@ class LabController {
       maxDeflectionNodeId: st.summary.maxDeflectionNodeId,
       leftReactionFy: st.summary.leftReactionFy,
       rightReactionFy: st.summary.rightReactionFy,
-      hasLargeSagCable: Boolean(st.summary.hasLargeSagCable),
+      hasLargeSagCable: Boolean(st.hasLargeSagCable),
       maxAbsAxialKn: maxAbsAxial / 1000,
       inspectorModeTag,
       inspectorMember,

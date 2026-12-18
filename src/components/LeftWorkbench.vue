@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue';
-import { MATERIAL_LIST } from '../core/materials.js';
+import { MATERIAL_LIST } from '../core/materials';
 import { useEditorStore, type EditTool } from '../stores/editorStore';
 import { useTelemetryStore } from '../stores/telemetryStore';
 import { labController } from '../bridge/labController';
