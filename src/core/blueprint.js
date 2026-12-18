@@ -173,6 +173,208 @@ export function mirrorBlueprintHorizontally(blueprint) {
 }
 
 /**
+ * Extract a portable subgraph from selected member IDs (implicitly carrying both endpoint nodes
+ * and all member/node attributes: material, size, deck, cable slack/prestress, support, jointType).
+ */
+export function extractSelectionSubgraph(blueprint, memberIds) {
+  const idSet = new Set(memberIds || []);
+  const members = blueprint.members.filter((m) => idSet.has(m.id));
+  if (members.length === 0) return null;
+
+  const nodeIdSet = new Set();
+  for (const m of members) {
+    nodeIdSet.add(m.n1);
+    nodeIdSet.add(m.n2);
+  }
+  const rawNodes = blueprint.nodes.filter((n) => nodeIdSet.has(n.id));
+  if (rawNodes.length === 0) return null;
+
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (const n of rawNodes) {
+    if (n.x < minX) minX = n.x;
+    if (n.x > maxX) maxX = n.x;
+    if (n.y < minY) minY = n.y;
+    if (n.y > maxY) maxY = n.y;
+  }
+  // Anchor at bounding-box center snapped cleanly to 0.5m grid so grid placement feels crisp
+  const anchorX = Math.round(((minX + maxX) * 0.5) * 2) / 2;
+  const anchorY = Math.round(((minY + maxY) * 0.5) * 2) / 2;
+
+  const nodes = rawNodes.map((n) => ({
+    localId: n.id,
+    rx: n.x - anchorX,
+    ry: n.y - anchorY,
+    x: n.x,
+    y: n.y,
+    support: n.support || 'none',
+    jointType: n.jointType === 'hinge' ? 'hinge' : 'rigid',
+  }));
+
+  const mems = members.map((m) => ({
+    n1: m.n1,
+    n2: m.n2,
+    materialId: m.materialId || 'steel',
+    sizeMm: m.sizeMm || 85,
+    isDeck: Boolean(m.isDeck),
+    slackPct: m.slackPct || 0,
+    prestressPct: m.prestressPct || 0,
+  }));
+
+  return { anchorX, anchorY, nodes, members: mems };
+}
+
+/**
+ * Transform a Ghost Blueprint subgraph (H flip, V flip, rotation in degrees) placed at target world (tx, ty).
+ */
+export function transformGhostSubgraph(subgraph, { tx, ty, flipH = false, flipV = false, rotDeg = 0 }) {
+  const rad = (rotDeg * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+
+  const worldNodes = subgraph.nodes.map((n) => {
+    const sx = flipH ? -n.rx : n.rx;
+    const sy = flipV ? -n.ry : n.ry;
+    const rx = sx * cos - sy * sin;
+    const ry = sx * sin + sy * cos;
+    return {
+      localId: n.localId,
+      x: Math.round((tx + rx) * 100) / 100,
+      y: Math.round((ty + ry) * 100) / 100,
+      support: n.support,
+      jointType: n.jointType,
+    };
+  });
+
+  return { nodes: worldNodes, members: subgraph.members };
+}
+
+/**
+ * Mirror a selection subgraph horizontally across a user-chosen vertical symmetry axis x = axisX.
+ */
+export function mirrorSubgraphAcrossAxisX(subgraph, axisX, experimentType = 'bridge') {
+  const worldNodes = subgraph.nodes.map((n) => {
+    const mx = Math.round((2 * axisX - n.x) * 100) / 100;
+    const isOnAxis = Math.abs(n.x - axisX) <= 0.08;
+    const mirroredSupport =
+      !isOnAxis && experimentType === 'bridge' && n.support === 'pin' ? 'roller' : n.support;
+    return {
+      localId: n.localId,
+      x: mx,
+      y: n.y,
+      support: mirroredSupport,
+      jointType: n.jointType,
+    };
+  });
+  return { nodes: worldNodes, members: subgraph.members };
+}
+
+/**
+ * Generate a smooth parabolic Two-Point Arc (upward arch when rise > 0, hanging cable when rise < 0).
+ */
+export function buildTwoPointArcSubgraph(p1, p2, rise, segments, defaults) {
+  const segCount = Math.max(2, Math.min(16, Math.round(segments || 6)));
+  const dx = p2.x - p1.x;
+  const dy = p2.y - p1.y;
+  const L = Math.max(1e-4, Math.hypot(dx, dy));
+  // Upward normal (-dy/L, dx/L) flipped if p2 is left of p1 so positive rise always bows UP (+y)
+  const sign = dx >= 0 ? 1 : -1;
+  const nx = (-dy / L) * sign;
+  const ny = (dx / L) * sign;
+
+  const nodes = [];
+  for (let i = 0; i <= segCount; i++) {
+    const t = i / segCount;
+    const offset = 4 * t * (1 - t) * rise;
+    const x = Math.round((p1.x + dx * t + nx * offset) * 100) / 100;
+    const y = Math.round((p1.y + dy * t + ny * offset) * 100) / 100;
+    nodes.push({
+      localId: `ARC_${i}`,
+      x,
+      y,
+      support: 'none',
+      jointType: defaults.materialId?.startsWith('cable') || defaults.materialId?.startsWith('rope') ? 'hinge' : 'rigid',
+    });
+  }
+
+  const members = [];
+  for (let i = 0; i < segCount; i++) {
+    members.push({
+      n1: `ARC_${i}`,
+      n2: `ARC_${i + 1}`,
+      materialId: defaults.materialId || 'steel',
+      sizeMm: defaults.sizeMm || 85,
+      isDeck: Boolean(defaults.isDeck),
+      slackPct: defaults.slackPct || 0,
+      prestressPct: defaults.prestressPct || 0,
+    });
+  }
+
+  return { nodes, members };
+}
+
+/**
+ * Stamp a transformed subgraph (Ghost Blueprint, Axis Mirror, or Two-Point Arc) into the live blueprint:
+ * - Auto-Welds any incoming node within `weldTol` (0.14m) of an existing node
+ * - Deduplicates any overlapping member
+ * - Preserves material, cross-section, deck flag, cable slack/prestress, and node rigid/hinge attributes
+ */
+export function stampSubgraphIntoBlueprint(blueprint, worldNodes, members, weldTol = 0.14) {
+  const idMap = new Map();
+  let addedNodes = 0;
+  let weldedNodes = 0;
+  let addedMembers = 0;
+  let skippedMembers = 0;
+  const placedMemberIds = [];
+
+  for (const wn of worldNodes) {
+    const existing = blueprint.nodes.find((n) => Math.hypot(n.x - wn.x, n.y - wn.y) <= weldTol);
+    if (existing) {
+      idMap.set(wn.localId, existing.id);
+      weldedNodes++;
+    } else {
+      const id = nextNodeId(blueprint);
+      blueprint.nodes.push({
+        id,
+        x: wn.x,
+        y: wn.y,
+        support: wn.support || 'none',
+        jointType: wn.jointType === 'hinge' ? 'hinge' : 'rigid',
+      });
+      idMap.set(wn.localId, id);
+      addedNodes++;
+    }
+  }
+
+  for (const m of members) {
+    const n1 = idMap.get(m.n1);
+    const n2 = idMap.get(m.n2);
+    if (!n1 || !n2 || n1 === n2) continue;
+    if (hasDuplicateMember(blueprint, n1, n2)) {
+      skippedMembers++;
+      continue;
+    }
+    const id = nextMemberId(blueprint);
+    blueprint.members.push({
+      id,
+      n1,
+      n2,
+      materialId: m.materialId || 'steel',
+      sizeMm: m.sizeMm || 85,
+      isDeck: Boolean(m.isDeck),
+      slackPct: m.slackPct || 0,
+      prestressPct: m.prestressPct || 0,
+    });
+    placedMemberIds.push(id);
+    addedMembers++;
+  }
+
+  return { addedNodes, weldedNodes, addedMembers, skippedMembers, placedMemberIds };
+}
+
+/**
  * Simple bounded Undo/Redo stack for blueprint edits.
  */
 export class BlueprintHistory {

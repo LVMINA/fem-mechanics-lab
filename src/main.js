@@ -7,6 +7,7 @@ import {
   BlueprintHistory,
   createEmptyBlueprint,
   deepClone,
+  extractSelectionSubgraph,
 } from './core/blueprint.js';
 import { captureRunSnapshot, computeComparisonDiff } from './core/snapshot.js';
 import { getGradientCss } from './ui/colormaps.js';
@@ -51,10 +52,11 @@ class MechanicsLabApp {
     };
     this.activeSettingsTab = 'options';
 
-    // Selection & probing
+    // Selection & clipboard
     this.hoveredItem = null;
     this.selectedItem = null;
     this.selectedMemberIds = new Set();
+    this.clipboardSubgraph = null;
     this.editorPreview = null;
 
     // Default properties for newly created members
@@ -135,6 +137,7 @@ class MechanicsLabApp {
       onToast: (msg) => this._showToast(msg),
       onPreviewChange: (prev) => {
         this.editorPreview = prev;
+        if (this.editor) this._updateContextualTip();
       },
       onRenderRequest: () => {},
       onRequireEditMode: () => {
@@ -150,6 +153,11 @@ class MechanicsLabApp {
           this.selectedItem = result.select;
           this.selectedMemberIds =
             result.select?.type === 'member' ? new Set([result.select.id]) : new Set();
+        }
+        if (result && result.selectMembers) {
+          this.selectedMemberIds = new Set(result.selectMembers);
+          const first = result.selectMembers[0] || null;
+          this.selectedItem = first ? { type: 'member', id: first } : null;
         }
         if (result && result.toast) {
           this._showToast(result.toast);
@@ -318,6 +326,14 @@ class MechanicsLabApp {
 
     document.getElementById('chk-continuous').addEventListener('change', (e) => {
       this.editor.setContinuousChain(e.target.checked);
+    });
+
+    document.getElementById('btn-ghost-dup').addEventListener('click', () => {
+      this._triggerGhostDuplicate();
+    });
+
+    document.getElementById('btn-axis-mirror').addEventListener('click', () => {
+      this._triggerAxisMirror();
     });
 
     document.getElementById('btn-select-same-mat').addEventListener('click', () => {
@@ -631,6 +647,43 @@ class MechanicsLabApp {
       if (e.code === 'Space') {
         e.preventDefault();
         this._togglePlayPause();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') {
+        if (this.selectedMemberIds.size > 0) {
+          e.preventDefault();
+          this.clipboardSubgraph = extractSelectionSubgraph(this.blueprint, this.selectedMemberIds);
+          this._showToast(`已复制 ${this.selectedMemberIds.size} 根构件到剪贴板，按 Ctrl+V 呼出虚影印章`);
+        }
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') {
+        if (this.clipboardSubgraph) {
+          e.preventDefault();
+          this.editor.startGhostStamp(deepClone(this.clipboardSubgraph));
+          this._updateContextualTip();
+          this._showToast('已呼出蓝图虚影：H/V 翻转 · Q/E 旋转 · Shift+左键连续盖章');
+        }
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'd') {
+        e.preventDefault();
+        this._triggerGhostDuplicate();
+      } else if (this.editor.ghostStamp && e.key.toLowerCase() === 'h') {
+        e.preventDefault();
+        this.editor.transformGhost('flipH');
+      } else if (this.editor.ghostStamp && e.key.toLowerCase() === 'v') {
+        e.preventDefault();
+        this.editor.transformGhost('flipV');
+      } else if (this.editor.ghostStamp && e.key.toLowerCase() === 'q') {
+        e.preventDefault();
+        this.editor.transformGhost(e.shiftKey ? 'rotFineCCW' : 'rotCCW');
+      } else if (this.editor.ghostStamp && (e.key.toLowerCase() === 'e' || e.key.toLowerCase() === 'r')) {
+        e.preventDefault();
+        this.editor.transformGhost(e.shiftKey ? 'rotFineCW' : 'rotCW');
+      } else if (this.editor.arcState && (e.key === '[' || e.key === '-')) {
+        e.preventDefault();
+        this.editor.adjustArcSegments(-1);
+      } else if (this.editor.arcState && (e.key === ']' || e.key === '=' || e.key === '+')) {
+        e.preventDefault();
+        this.editor.adjustArcSegments(1);
+      } else if (e.key.toLowerCase() === 'm' && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        this._triggerAxisMirror();
       } else if (e.key === 's' || e.key === 'S') {
         this._singleStep();
       } else if (e.key === 'r' || e.key === 'R') {
@@ -659,6 +712,9 @@ class MechanicsLabApp {
       } else if (e.key === '6') {
         this.editor.setTool('joint');
         this._syncToolButtons();
+      } else if (e.key === '7') {
+        this.editor.setTool('arc');
+        this._syncToolButtons();
       } else if (e.key === 'Delete' || e.key === 'Backspace') {
         if (this.selectedMemberIds.size > 0 || this.selectedItem) {
           e.preventDefault();
@@ -666,7 +722,9 @@ class MechanicsLabApp {
         }
       } else if (e.key === 'Escape') {
         this._closeModal();
-        if (!this.editor.breakChain()) {
+        if (this.editor.cancelOverlayModes()) {
+          this._updateContextualTip();
+        } else if (!this.editor.breakChain()) {
           this.editor.setTool('select');
           this._syncToolButtons();
         }
@@ -945,6 +1003,39 @@ class MechanicsLabApp {
     this._updateScaleNotice();
   }
 
+  _triggerGhostDuplicate() {
+    const ids =
+      this.selectedMemberIds.size > 0
+        ? Array.from(this.selectedMemberIds)
+        : this.blueprint.members.map((m) => m.id);
+    if (ids.length === 0) {
+      this._showToast('请先选中或搭建构件后再使用虚影复制');
+      return;
+    }
+    const sub = extractSelectionSubgraph(this.blueprint, ids);
+    if (!sub) return;
+    this.clipboardSubgraph = deepClone(sub);
+    this.editor.startGhostStamp(sub);
+    this._updateContextualTip();
+    this._showToast(`虚影印章已生成 (${ids.length} 根)：H/V 翻转 · Q/E 旋转 · 左键落盘 · Shift+左键连续盖章`);
+  }
+
+  _triggerAxisMirror() {
+    const ids =
+      this.selectedMemberIds.size > 0
+        ? Array.from(this.selectedMemberIds)
+        : this.blueprint.members.map((m) => m.id);
+    if (ids.length === 0) {
+      this._showToast('请先选中或搭建半侧结构后再使用镜像复制');
+      return;
+    }
+    const sub = extractSelectionSubgraph(this.blueprint, ids);
+    if (!sub) return;
+    this.editor.startAxisMirror(sub);
+    this._updateContextualTip();
+    this._showToast('移动鼠标选择青色对称轴（磁吸节点/中点），左键确认对称落盘');
+  }
+
   _syncToolButtons() {
     document.querySelectorAll('#tool-grid .tool-btn').forEach((b) =>
       b.classList.toggle('active', b.dataset.tool === this.editor.tool)
@@ -952,17 +1043,30 @@ class MechanicsLabApp {
     document
       .getElementById('support-brush-bar')
       .classList.toggle('hidden', this.editor.tool !== 'support');
+    this._updateContextualTip();
+  }
 
+  _updateContextualTip() {
+    const tipEl = document.getElementById('canvas-tool-tip');
+    if (!tipEl) return;
+    if (this.editor.ghostStamp) {
+      tipEl.textContent = '虚影印章：H 水平翻转 · V 垂直翻转 · Q/E 旋转 90°（Shift+Q/E 15°）· 左键落盘自动焊点 · Shift+左键连续盖章 · Esc/右键取消';
+      return;
+    }
+    if (this.editor.axisMirror) {
+      tipEl.textContent = '轴对称镜像：移动鼠标定位青色对称轴（自动磁吸节点/网格/跨中）· 左键落盘自动焊合轴上节点 · Esc/右键取消';
+      return;
+    }
     const tips = {
-      select: '选择/框选：拖节点联动连杆 · 空白处左键框选 · Shift框选增选 · Alt框选减选 · Shift/Ctrl点多选 · Delete删 · 右键拖平移',
+      select: '选择/框选：拖节点联动连杆 · 空白处左键框选(Shift增/Alt减) · Ctrl+D 虚影复制 · M 对称轴镜像 · Delete删 · 右键拖平移',
       node: '添加节点：点空白放节点 · 点已有杆件可自动一分为二插节点 · 按住 Alt 临时关网格吸附',
       member: '连续连杆：左键 A→B→C 连续拉杆（磁吸已有节点）· 短按右键或 Esc 断开链条 · 右键拖动平移',
+      arc: '两点生弧：先点起点 A → 再点终点 B → 移动鼠标拉出向上拱或向下悬索弧度 · 按 [ / ] 增减分段数 · 左键生成',
       support: '布置支座：选择下方支座类型后点击节点应用/取消 · 建议桥梁一端用固定铰、一端用滑动支座',
       joint: '刚/铰节点：点击任意节点在「刚性焊接（传弯矩）」与「铰接销轴（空心圆 · M=0）」间切换，配合「弯矩 M」视图效果最直观',
       delete: '删除模式：点击任意构件或节点直接删除 · Ctrl+Z 随时撤销',
     };
-    const tipEl = document.getElementById('canvas-tool-tip');
-    if (tipEl) tipEl.textContent = tips[this.editor.tool] || tips.select;
+    tipEl.textContent = tips[this.editor.tool] || tips.select;
   }
 
   _syncMemberPropPanel() {

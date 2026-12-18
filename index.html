@@ -58,6 +58,9 @@
               <button class="tool-btn" data-tool="member" title="连接两个节点生成梁-杆构件 (3)">
                 <span class="tool-ic">╱</span><span>连接构件</span>
               </button>
+              <button class="tool-btn" data-tool="arc" title="两点生弧：点起点→终点→拉拱高/垂度生成弧形拱或悬索 (7)">
+                <span class="tool-ic">⌒</span><span>两点生弧</span>
+              </button>
               <button class="tool-btn" data-tool="support" title="点击节点布置/切换支座约束 (4)">
                 <span class="tool-ic">△</span><span>布置支座</span>
               </button>
@@ -67,6 +70,11 @@
               <button class="tool-btn tool-danger" data-tool="delete" title="点击删除节点或构件 (5)">
                 <span class="tool-ic">✕</span><span>删除</span>
               </button>
+            </div>
+
+            <div class="quick-pos-row" style="margin-top:6px;">
+              <button id="btn-ghost-dup" class="btn-chip" title="将选中构件生成跟随鼠标的虚影印章，按 H/V 翻转、Q/E 旋转、Shift+左键连续盖章 (Ctrl+D)">⧉ 虚影复制 (Ctrl+D)</button>
+              <button id="btn-axis-mirror" class="btn-chip" title="指定画布对称轴，实时预览并落盘轴对称镜像结构，自动合并轴上节点 (M)">⫴ 镜像复制 (M)</button>
             </div>
 
             <div id="support-brush-bar" class="sub-bar hidden">

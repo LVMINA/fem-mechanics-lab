@@ -1160,6 +1160,119 @@ export class FemCanvasRenderer {
   _drawEditorPreview(ctx, preview, nodeMap, members, deformScale) {
     ctx.save();
 
+    // 0A. Ghost Blueprint Stamp / Interactive Axis Mirror / Two-Point Arc Preview!
+    if (preview.ghostNodes && preview.ghostMembers) {
+      // Optional vertical dashed symmetry axis for Core Flow B (Axis Mirror)
+      if (preview.mirrorAxisX !== undefined && preview.mirrorAxisX !== null) {
+        const axScreen = this.worldToScreen(preview.mirrorAxisX, 0).x;
+        ctx.strokeStyle = '#22d3ee';
+        ctx.lineWidth = 2;
+        ctx.setLineDash([8, 6]);
+        ctx.beginPath();
+        ctx.moveTo(axScreen, 0);
+        ctx.lineTo(axScreen, this.height);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        ctx.font = '700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+        const tag = `对称轴 x = ${preview.mirrorAxisX.toFixed(2)} m`;
+        const tw = ctx.measureText(tag).width + 12;
+        ctx.fillStyle = 'rgba(11, 16, 23, 0.92)';
+        ctx.fillRect(axScreen - tw / 2, 64, tw, 18);
+        ctx.strokeStyle = '#22d3ee';
+        ctx.lineWidth = 1.2;
+        ctx.strokeRect(axScreen - tw / 2, 64, tw, 18);
+        ctx.fillStyle = '#67e8f9';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(tag, axScreen, 73);
+      }
+
+      const gMap = new Map();
+      for (const gn of preview.ghostNodes) gMap.set(gn.localId, gn);
+
+      // Translucent bright cyan ghost members
+      ctx.strokeStyle = 'rgba(34, 211, 238, 0.85)';
+      ctx.lineWidth = 3.2;
+      ctx.setLineDash([6, 4]);
+      ctx.beginPath();
+      for (const gm of preview.ghostMembers) {
+        const a = gMap.get(gm.n1);
+        const b = gMap.get(gm.n2);
+        if (!a || !b) continue;
+        const pa = this.worldToScreen(a.x, a.y);
+        const pb = this.worldToScreen(b.x, b.y);
+        ctx.moveTo(pa.x, pa.y);
+        ctx.lineTo(pb.x, pb.y);
+      }
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Ghost nodes + Auto-Weld magnetic match double rings!
+      const weldSet = new Set(preview.weldLocalIds || []);
+      for (const gn of preview.ghostNodes) {
+        const sp = this.worldToScreen(gn.x, gn.y);
+        const isWeld = weldSet.has(gn.localId);
+        if (isWeld) {
+          ctx.strokeStyle = '#34d399';
+          ctx.lineWidth = 2.4;
+          ctx.beginPath();
+          ctx.arc(sp.x, sp.y, 10.5, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+        ctx.beginPath();
+        ctx.arc(sp.x, sp.y, 4.5, 0, Math.PI * 2);
+        ctx.fillStyle = gn.jointType === 'hinge' ? '#0b1017' : isWeld ? '#34d399' : '#22d3ee';
+        ctx.fill();
+        ctx.lineWidth = 1.8;
+        ctx.strokeStyle = isWeld ? '#34d399' : '#a5f3fc';
+        ctx.stroke();
+      }
+
+      if (preview.hudLabel && preview.cursorWorld) {
+        const csp = this.worldToScreen(preview.cursorWorld.x, preview.cursorWorld.y);
+        ctx.font = '700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+        const tw = ctx.measureText(preview.hudLabel).width + 12;
+        ctx.fillStyle = 'rgba(11, 16, 23, 0.92)';
+        ctx.fillRect(csp.x + 12, csp.y - 26, tw, 18);
+        ctx.strokeStyle = '#22d3ee';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(csp.x + 12, csp.y - 26, tw, 18);
+        ctx.fillStyle = '#67e8f9';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(preview.hudLabel, csp.x + 18, csp.y - 17);
+      }
+      ctx.restore();
+      return;
+    }
+
+    // 0B. Two-Point Arc Stage 1 preview (Start point A picked, waiting for End point B)
+    if (preview.arcP1 && !preview.arcP2 && preview.cursorWorld) {
+      const p1 = this.worldToScreen(preview.arcP1.x, preview.arcP1.y);
+      const p2 = this.worldToScreen(preview.cursorWorld.x, preview.cursorWorld.y);
+      ctx.strokeStyle = '#22d3ee';
+      ctx.lineWidth = 2.2;
+      ctx.setLineDash([6, 4]);
+      ctx.beginPath();
+      ctx.moveTo(p1.x, p1.y);
+      ctx.lineTo(p2.x, p2.y);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      ctx.beginPath();
+      ctx.arc(p1.x, p1.y, 7, 0, Math.PI * 2);
+      ctx.stroke();
+
+      const span = Math.hypot(preview.cursorWorld.x - preview.arcP1.x, preview.cursorWorld.y - preview.arcP1.y);
+      ctx.font = '700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+      ctx.fillStyle = '#67e8f9';
+      ctx.textAlign = 'center';
+      ctx.fillText(`弧跨 L=${span.toFixed(2)}m（点击确定终点 B）`, 0.5 * (p1.x + p2.x), 0.5 * (p1.y + p2.y) - 12);
+      ctx.restore();
+      return;
+    }
+
     // 0. Box-select marquee rectangle (replace / add / subtract)
     if (preview.marquee) {
       const { x1, y1, x2, y2, mode } = preview.marquee;
