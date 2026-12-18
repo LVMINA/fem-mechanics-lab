@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, nextTick, ref, watch } from 'vue';
 import { MATERIAL_LIST } from '../core/materials.js';
 import { useEditorStore, type EditTool } from '../stores/editorStore';
 import { useTelemetryStore } from '../stores/telemetryStore';
@@ -11,6 +11,20 @@ const telemetryStore = useTelemetryStore();
 
 // Loading card supports collapse/expand to free vertical space
 const loadingCollapsed = ref(false);
+const materialListRef = ref<HTMLElement | null>(null);
+
+// Keep currently active material row visible inside the bounded scroll container
+watch(
+  () => editorStore.propMaterialId,
+  async (matId) => {
+    if (!matId || matId === 'mixed') return;
+    await nextTick();
+    const container = materialListRef.value;
+    if (!container) return;
+    const activeBtn = container.querySelector<HTMLElement>(`[data-material-id="${matId}"]`);
+    activeBtn?.scrollIntoView({ block: 'nearest' });
+  }
+);
 
 const compactTools: Array<{
   id: EditTool;
@@ -150,7 +164,11 @@ function onPrestressInput(e: Event): void {
 }
 
 function onSliderStart(): void {
-  labController.recordBlueprintUndoCheckpoint();
+  labController.beginSliderTransaction();
+}
+
+function onSliderEnd(): void {
+  labController.commitSliderTransaction();
 }
 </script>
 
@@ -283,7 +301,7 @@ function onSliderStart(): void {
             <label>材料类型</label>
             <span v-if="editorStore.propMaterialId === 'mixed'" class="pill-muted">混合材质</span>
           </div>
-          <div class="material-list" id="material-card-grid">
+          <div ref="materialListRef" class="material-list" id="material-card-grid">
             <button
               v-for="mat in materialCards"
               :key="mat.id"
@@ -324,7 +342,9 @@ function onSliderStart(): void {
               step="2"
               :value="editorStore.propSizeMm"
               @pointerdown="onSliderStart"
+              @focus="onSliderStart"
               @input="onSizeInput"
+              @change="onSliderEnd"
             />
             <button
               id="btn-size-up"
@@ -366,7 +386,9 @@ function onSliderStart(): void {
               step="0.5"
               :value="editorStore.propSlackPct"
               @pointerdown="onSliderStart"
+              @focus="onSliderStart"
               @input="onSlackInput"
+              @change="onSliderEnd"
             />
           </div>
           <div class="form-row">
@@ -382,7 +404,9 @@ function onSliderStart(): void {
               step="1"
               :value="editorStore.propPrestressPct"
               @pointerdown="onSliderStart"
+              @focus="onSliderStart"
               @input="onPrestressInput"
+              @change="onSliderEnd"
             />
           </div>
         </div>
@@ -421,7 +445,9 @@ function onSliderStart(): void {
               step="10"
               :value="editorStore.loadForceKn"
               @pointerdown="onSliderStart"
+              @focus="onSliderStart"
               @input="labController.setBridgeForce(Number(($event.target as HTMLInputElement).value))"
+              @change="onSliderEnd"
             />
           </div>
 
@@ -440,7 +466,9 @@ function onSliderStart(): void {
               step="0.1"
               :value="editorStore.loadX"
               @pointerdown="onSliderStart"
+              @focus="onSliderStart"
               @input="labController.setBridgeLoadX(Number(($event.target as HTMLInputElement).value))"
+              @change="onSliderEnd"
             />
             <div class="quick-pos-row">
               <button class="btn-chip" data-bridge-frac="0.25" @click="labController.setBridgeLoadFraction(0.25)">
@@ -480,7 +508,9 @@ function onSliderStart(): void {
               step="0.25"
               :value="editorStore.movingSpeed"
               @pointerdown="onSliderStart"
+              @focus="onSliderStart"
               @input="labController.setMovingSpeed(Number(($event.target as HTMLInputElement).value))"
+              @change="onSliderEnd"
             />
           </div>
 
@@ -512,7 +542,9 @@ function onSliderStart(): void {
               step="1"
               :value="editorStore.pressSpeedMmS"
               @pointerdown="onSliderStart"
+              @focus="onSliderStart"
               @input="labController.setPressSpeed(Number(($event.target as HTMLInputElement).value))"
+              @change="onSliderEnd"
             />
           </div>
 
@@ -529,7 +561,9 @@ function onSliderStart(): void {
               step="10"
               :value="editorStore.maxStrokeMm"
               @pointerdown="onSliderStart"
+              @focus="onSliderStart"
               @input="labController.setPressMaxStroke(Number(($event.target as HTMLInputElement).value))"
+              @change="onSliderEnd"
             />
           </div>
 
@@ -606,6 +640,10 @@ function onSliderStart(): void {
 </template>
 
 <style scoped>
+.dock-left > .panel-card {
+  flex-shrink: 0;
+}
+
 /* Single-row compact icon tool strip */
 .tool-strip {
   display: grid;
@@ -710,11 +748,34 @@ function onSliderStart(): void {
   padding: 10px;
 }
 
-/* Single-Column Full-Width Engineering Material Cards */
+/* Single-Column Full-Width Scrollable Engineering Material Cards (~3 rows visible) */
 .material-list {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  max-height: 112px;
+  overflow-y: auto;
+  padding-right: 3px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-hi) transparent;
+}
+
+.material-list::-webkit-scrollbar {
+  width: 5px;
+}
+
+.material-list::-webkit-scrollbar-track {
+  background: rgba(9, 13, 19, 0.35);
+  border-radius: 3px;
+}
+
+.material-list::-webkit-scrollbar-thumb {
+  background: var(--border-hi);
+  border-radius: 3px;
+}
+
+.material-list::-webkit-scrollbar-thumb:hover {
+  background: var(--accent);
 }
 
 .mat-row-card {

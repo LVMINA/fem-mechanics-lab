@@ -11,8 +11,7 @@
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "test:legacy": "node --test tests/acceptance.test.mjs",
-    "build:legacy": "node build.mjs"
+    "test:legacy": "node --test tests/acceptance.test.mjs"
   },
   "dependencies": {
     "pinia": "^2.3.1",

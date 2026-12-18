@@ -118,6 +118,7 @@ class LabController {
   private clipboardSubgraph: any = null;
   private editorPreview: any = null;
   private baselineSnapshot: any = null;
+  private pendingSliderSnapshot: LabBlueprint | null = null;
   private modalBlocked = false;
 
   private newMemberDefaults = {
@@ -884,6 +885,22 @@ class LabController {
   }
 
   // --- Experiment Loading Controls ---
+
+  beginSliderTransaction(): void {
+    if (!this.pendingSliderSnapshot) {
+      this.pendingSliderSnapshot = deepClone(this.blueprint);
+    }
+  }
+
+  commitSliderTransaction(): void {
+    if (!this.pendingSliderSnapshot) return;
+    const before = this.pendingSliderSnapshot;
+    this.pendingSliderSnapshot = null;
+    if (JSON.stringify(before) !== JSON.stringify(this.blueprint)) {
+      this.history.push(before);
+      this.pushEditorState();
+    }
+  }
 
   recordBlueprintUndoCheckpoint(): void {
     this.history.push(deepClone(this.blueprint));
