@@ -1,18 +1,18 @@
-import { FrameFemBackend } from './solvers/frameFemBackend.js';
-import { IndustrialDropHammerBackendStub } from './solvers/continuumRoadmap.js';
-import { EXPERIMENT_STATIONS } from './experiments/experimentTypes.js';
-import { PRESET_REGISTRY, getDefaultPreset, getPresetById } from './experiments/presets.js';
-import { MATERIAL_LIST, getMaterial, computeSectionProps } from './core/materials.js';
+import { FrameFemBackend } from '../core/fem/index.js';
+import { IndustrialDropHammerBackendStub } from '../solvers/continuumRoadmap.js';
+import { EXPERIMENT_STATIONS } from '../experiments/experimentTypes.js';
+import { PRESET_REGISTRY, getDefaultPreset, getPresetById } from '../experiments/presets.js';
+import { MATERIAL_LIST, getMaterial, computeSectionProps } from '../core/materials.js';
 import {
   BlueprintHistory,
   createEmptyBlueprint,
   deepClone,
   extractSelectionSubgraph,
-} from './core/blueprint.js';
-import { captureRunSnapshot, computeComparisonDiff } from './core/snapshot.js';
-import { getGradientCss } from './ui/colormaps.js';
-import { FemCanvasRenderer } from './ui/canvasRenderer.js';
-import { CanvasEditorController } from './ui/editorController.js';
+} from '../core/blueprint.js';
+import { captureRunSnapshot, computeComparisonDiff } from '../core/snapshot.js';
+import { getGradientCss } from '../ui/colormaps.js';
+import { FemCanvasRenderer } from '../core/canvas/index.js';
+import { CanvasEditorController } from '../ui/editorController.js';
 import {
   renderInspectorHtml,
   renderCompareHtml,
@@ -20,14 +20,19 @@ import {
   renderEventLogHtml,
   renderDisclosureHtml,
   renderSettingsHtml,
-} from './ui/panels.js';
+} from '../ui/panels.js';
 
 /**
- * Unified Lab Application Controller.
+ * Unified Lab Application Controller (hosted via markRaw inside `src/bridge/labController.ts`).
  * Orchestrates Blueprint editing, Backend simulation stepping, Rendering, Probing, and A/B Comparison.
  */
-class MechanicsLabApp {
-  constructor() {
+export class MechanicsLabApp {
+  constructor(options = {}) {
+    this._onStateSync = typeof options.onStateSync === 'function' ? options.onStateSync : null;
+    this._modalBlocked = false;
+    this._destroyed = false;
+    this._rafId = 0;
+
     this.backend = new FrameFemBackend();
     this.history = new BlueprintHistory(60);
 
@@ -202,7 +207,104 @@ class MechanicsLabApp {
 
     this._lastRafTs = performance.now();
     this._uiTickCounter = 0;
-    requestAnimationFrame((ts) => this._loop(ts));
+    this._rafId = requestAnimationFrame((ts) => this._loop(ts));
+  }
+
+  setModalBlocked(blocked) {
+    this._modalBlocked = Boolean(blocked);
+  }
+
+  destroy() {
+    this._destroyed = true;
+    if (this._rafId) {
+      cancelAnimationFrame(this._rafId);
+      this._rafId = 0;
+    }
+    clearTimeout(this.toastTimer);
+    if (this._onResize) window.removeEventListener('resize', this._onResize);
+    if (this._onKeyDown) window.removeEventListener('keydown', this._onKeyDown);
+  }
+
+  getEditorSummary() {
+    return {
+      scene: this.experimentType,
+      blueprintName: this.blueprint?.name || '未命名结构',
+      nodeCount: this.blueprint?.nodes?.length || 0,
+      memberCount: this.blueprint?.members?.length || 0,
+      simPhase: this.simPhase,
+    };
+  }
+
+  _emitStateSync() {
+    if (this._onStateSync) {
+      this._onStateSync(this.getEditorSummary());
+    }
+  }
+
+  exportBlueprint() {
+    const bp = deepClone(this.blueprint);
+    bp.experimentType = this.experimentType;
+    return bp;
+  }
+
+  /**
+   * Clean Reset Iron Rule for loading a saved blueprint:
+   * Completely clears simulation clock, nodal state/velocity history, fracture/yield/buckling states,
+   * failure event log, A/B comparison baseline, ghost overlay, undo history, and auto-fits viewport.
+   */
+  importBlueprintCleanly(bp) {
+    const nextBp = deepClone(bp);
+    const nextScene = nextBp.experimentType === 'press' ? 'press' : 'bridge';
+
+    this.simPhase = 'editing';
+    this._simAccum = 0;
+    this.autoScaledThisRun = false;
+    this.baselineSnapshot = null;
+    this.showGhost = false;
+    const ghostChk = document.getElementById('chk-ghost');
+    if (ghostChk) ghostChk.checked = false;
+
+    this.editor.cancelOverlayModes();
+    this.editor.breakChain();
+    this.editorPreview = null;
+    this.selectedItem = null;
+    this.selectedMemberIds.clear();
+    this.hoveredItem = null;
+    this.history.clear();
+
+    this.experimentType = nextScene;
+    document.querySelectorAll('.station-tab').forEach((b) =>
+      b.classList.toggle('active', b.dataset.station === nextScene)
+    );
+
+    this.deformScale =
+      nextBp.defaultDeformScale !== undefined
+        ? Number(nextBp.defaultDeformScale)
+        : nextScene === 'press'
+          ? 5
+          : 15;
+
+    nextBp.experimentType = nextScene;
+    if (!nextBp.config || typeof nextBp.config !== 'object') {
+      nextBp.config = {};
+    }
+    nextBp.config.manualStrokeMm = null;
+
+    this.blueprint = nextBp;
+    this._reinitBackendFromBlueprint();
+    this.renderer.resize();
+    this.renderer.fitBlueprint(this.blueprint);
+    this._populatePresetDropdown();
+    this._syncAllUi();
+    this._showToast(`已读取存档「${nextBp.name || '未命名结构'}」并彻底重置仿真状态`);
+  }
+
+  resetSimulationCleanly() {
+    this.baselineSnapshot = null;
+    this.showGhost = false;
+    const ghostChk = document.getElementById('chk-ghost');
+    if (ghostChk) ghostChk.checked = false;
+    this._resetToBlueprint({ autoSaveSnapshot: false });
   }
 
   _initDom() {
@@ -238,9 +340,10 @@ class MechanicsLabApp {
   }
 
   _bindEvents() {
-    window.addEventListener('resize', () => {
+    this._onResize = () => {
       this.renderer.resize();
-    });
+    };
+    window.addEventListener('resize', this._onResize);
 
     // Station switching
     document.getElementById('station-tabs').addEventListener('click', (e) => {
@@ -642,8 +745,9 @@ class MechanicsLabApp {
     });
 
     // Keyboard shortcuts
-    window.addEventListener('keydown', (e) => {
-      if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+    this._onKeyDown = (e) => {
+      if (this._modalBlocked) return;
+      if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || e.target.tagName === 'TEXTAREA') return;
       if (e.code === 'Space') {
         e.preventDefault();
         this._togglePlayPause();
@@ -729,7 +833,8 @@ class MechanicsLabApp {
           this._syncToolButtons();
         }
       }
-    });
+    };
+    window.addEventListener('keydown', this._onKeyDown);
   }
 
   _switchExperimentStation(stationId) {
@@ -980,6 +1085,7 @@ class MechanicsLabApp {
     this._refreshDynamicPanels();
     document.getElementById('btn-undo').disabled = !this.history.canUndo();
     document.getElementById('btn-redo').disabled = !this.history.canRedo();
+    this._emitStateSync();
   }
 
   _syncSolverModeButtons() {
@@ -1251,6 +1357,7 @@ class MechanicsLabApp {
       phaseBadge.textContent = '编辑蓝图态';
       phaseBadge.className = 'badge badge-info';
     }
+    this._emitStateSync();
   }
 
   _updateScaleNotice() {
@@ -1479,10 +1586,8 @@ class MechanicsLabApp {
       isRunning: this.simPhase === 'running',
     });
 
-    requestAnimationFrame((nextTs) => this._loop(nextTs));
+    if (!this._destroyed) {
+      this._rafId = requestAnimationFrame((nextTs) => this._loop(nextTs));
+    }
   }
 }
-
-window.addEventListener('DOMContentLoaded', () => {
-  window.feLabApp = new MechanicsLabApp();
-});
