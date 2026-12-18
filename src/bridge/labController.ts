@@ -739,10 +739,13 @@ class LabController {
 
   selectSameMaterial(): void {
     const targetMatId =
-      this.selectedMemberIds.size > 0
-        ? this.blueprint.members.find((m) => this.selectedMemberIds.has(m.id))?.materialId ||
+      this.selectedItem?.type === 'member'
+        ? this.blueprint.members.find((m) => m.id === this.selectedItem!.id)?.materialId ||
           this.newMemberDefaults.materialId
-        : this.newMemberDefaults.materialId;
+        : this.selectedMemberIds.size > 0
+          ? this.blueprint.members.find((m) => this.selectedMemberIds.has(m.id))?.materialId ||
+            this.newMemberDefaults.materialId
+          : this.newMemberDefaults.materialId;
     const matched = this.blueprint.members.filter((m) => m.materialId === targetMatId);
     if (matched.length === 0) {
       this._showToast(`当前画布中没有「${getMaterial(targetMatId).shortName}」材质的构件`);
@@ -956,26 +959,29 @@ class LabController {
   }
 
   setPressManualStroke(valMm: number): void {
-    this.blueprint.config.manualStrokeMm = valMm;
-    this.backend.updateRuntimeConfig({ manualStrokeMm: valMm });
     if (this.simPhase === 'editing') this.simPhase = 'paused';
+    this.backend.updateRuntimeConfig({ manualStrokeMm: valMm });
     for (let i = 0; i < 4; i++) this.backend.step(FIXED_DT);
     this.pushEditorState();
     this.pushTelemetryNow();
   }
 
   nudgePressStroke(): void {
-    const st = this.backend.getFrameState();
-    const curMm = st.pressState ? st.pressState.stroke * 1000 : 0;
-    const maxMm = this.blueprint.config.maxStrokeMm ?? 140;
-    const nextMm = Math.min(maxMm, Math.round((curMm + 1.0) * 2) / 2);
-    this.setPressManualStroke(nextMm);
+    const ps = this.backend.getFrameState().pressState;
+    if (!ps) return;
+    if (this.simPhase === 'editing') this.simPhase = 'paused';
+    const nextMm = Math.min(ps.maxStroke * 1000, ps.stroke * 1000 + 1.0);
+    this.backend.updateRuntimeConfig({ manualStrokeMm: nextMm });
+    for (let i = 0; i < 6; i++) this.backend.step(FIXED_DT);
+    this.pushEditorState();
+    this.pushTelemetryNow();
   }
 
   resumePressAuto(): void {
-    this.blueprint.config.manualStrokeMm = null;
     this.backend.updateRuntimeConfig({ manualStrokeMm: null });
     this.pushEditorState();
+    this.pushTelemetryNow();
+    this._showToast('已恢复压头匀速自动下压模式');
   }
 
   // --- Transport & Snapshots ---
@@ -1036,15 +1042,11 @@ class LabController {
 
   saveSnapshotA(): void {
     const st = this.backend.getFrameState();
-    if (!st || st.stepCount === 0) {
-      this._showToast('请先启动或单步运行实验，再保存对照快照 A');
-      return;
-    }
     const snap = captureRunSnapshot(st);
     if (!snap) return;
     this.baselineSnapshot = markRaw(snap);
     this.pushTelemetryNow();
-    this._showToast(`已保存基线快照 A（${this.baselineSnapshot.label}）`);
+    this._showToast(`已保存对照基线 A：${this.baselineSnapshot.label}`);
   }
 
   clearSnapshotA(): void {
@@ -1113,6 +1115,7 @@ class LabController {
     let propSizeMixed = false;
     let propSizeRangeText = `${propSizeMm} mm`;
     let propIsDeck = this.newMemberDefaults.isDeck;
+    let propIsDeckIndeterminate = false;
     let propIsCable = Boolean(getMaterial(propMaterialId).tensionOnly);
     let propHasAnyCable = propIsCable;
     let propSlackPct = this.newMemberDefaults.slackPct;
@@ -1129,7 +1132,9 @@ class LabController {
       propSizeMm = Math.round(sizes.reduce((a, b) => a + b, 0) / sizes.length);
       propSizeRangeText = propSizeMixed ? `混合 (${minSize}~${maxSize} mm)` : `${minSize} mm`;
 
-      propIsDeck = selectedMembers.every((m) => m.isDeck);
+      const deckSet = new Set(selectedMembers.map((m) => Boolean(m.isDeck)));
+      propIsDeckIndeterminate = deckSet.size > 1;
+      propIsDeck = deckSet.size === 1 && deckSet.has(true);
       const cableMembers = selectedMembers.filter((m) => getMaterial(m.materialId).tensionOnly);
       propHasAnyCable = cableMembers.length > 0;
       propIsCable = cableMembers.length === selCount;
@@ -1203,6 +1208,7 @@ class LabController {
       propSizeMixed,
       propSizeRangeText,
       propIsDeck,
+      propIsDeckIndeterminate,
       propIsCable,
       propHasAnyCable,
       propSlackPct,
@@ -1220,7 +1226,11 @@ class LabController {
 
       pressSpeedMmS: cfg.pressSpeedMmS !== undefined ? Number(cfg.pressSpeedMmS) : 10,
       maxStrokeMm: cfg.maxStrokeMm !== undefined ? Number(cfg.maxStrokeMm) : 140,
-      manualStrokeMm: cfg.manualStrokeMm !== undefined ? (cfg.manualStrokeMm as number | null) : null,
+      manualStrokeMm:
+        this.backend.getFrameState()?.pressState?.manualStroke !== null &&
+        this.backend.getFrameState()?.pressState?.manualStroke !== undefined
+          ? this.backend.getFrameState().pressState.manualStroke * 1000
+          : null,
     };
 
     this.hooks.onEditorSync(payload);

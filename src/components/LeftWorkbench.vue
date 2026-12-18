@@ -37,35 +37,44 @@ const supportOptions: Array<{ id: SupportType; label: string; title: string }> =
 
 interface MaterialCardMeta {
   id: string;
-  shortName: string;
-  badge: string;
+  fullName: string;
+  modulusLabel: string;
   swatchColor: string;
   lineStyle: 'solid' | 'brittle' | 'cable' | 'rope';
-  tooltip: string;
+  description: string;
 }
 
-const MATERIAL_VISUALS: Record<string, { color: string; line: 'solid' | 'brittle' | 'cable' | 'rope'; badge: string }> = {
-  steel: { color: '#38bdf8', line: 'solid', badge: '200 GPa · 韧' },
-  brittle: { color: '#fb7185', line: 'brittle', badge: '48 GPa · 脆' },
-  aluminum: { color: '#cbd5e1', line: 'solid', badge: '70 GPa · 轻' },
-  timber: { color: '#d97706', line: 'solid', badge: '14 GPa · 柔' },
-  'cable-steel': { color: '#22d3ee', line: 'cable', badge: '185 GPa · 索' },
-  'rope-nylon': { color: '#a78bfa', line: 'rope', badge: '4.5 GPa · 绳' },
+const MATERIAL_VISUALS: Record<string, { color: string; line: 'solid' | 'brittle' | 'cable' | 'rope'; modulus: string }> = {
+  steel: { color: '#38bdf8', line: 'solid', modulus: '200 GPa' },
+  brittle: { color: '#fb7185', line: 'brittle', modulus: '48 GPa' },
+  aluminum: { color: '#cbd5e1', line: 'solid', modulus: '70 GPa' },
+  timber: { color: '#d97706', line: 'solid', modulus: '14 GPa' },
+  'cable-steel': { color: '#22d3ee', line: 'cable', modulus: '185 GPa' },
+  'rope-nylon': { color: '#a78bfa', line: 'rope', modulus: '4.5 GPa' },
 };
 
 const materialCards = computed<MaterialCardMeta[]>(() =>
   (MATERIAL_LIST as Array<any>).map((m) => {
-    const vis = MATERIAL_VISUALS[m.id] || { color: '#94a3b8', line: 'solid' as const, badge: '' };
+    const vis = MATERIAL_VISUALS[m.id] || { color: '#94a3b8', line: 'solid' as const, modulus: '' };
+    const fullName = String(m.name || m.shortName).replace(/\s*\(([^)]+)\)/g, '（$1）');
     return {
       id: m.id,
-      shortName: m.shortName,
-      badge: vis.badge,
+      fullName,
+      modulusLabel: vis.modulus,
       swatchColor: vis.color,
       lineStyle: vis.line,
-      tooltip: `${m.name}\n${m.description}`,
+      description: String(m.description || ''),
     };
   })
 );
+
+const activeMaterialDescription = computed(() => {
+  if (editorStore.propMaterialId === 'mixed') {
+    return '选区包含多种不同材料；点击上方材料条可统一更换材质，或保持不变仅缩放截面粗细。';
+  }
+  const found = materialCards.value.find((m) => m.id === editorStore.propMaterialId);
+  return found ? found.description : '';
+});
 
 const isSelectionContext = computed(() => editorStore.selectedMemberCount > 0);
 
@@ -132,12 +141,12 @@ function onDeckChange(e: Event): void {
 
 function onSlackInput(e: Event): void {
   const val = Number((e.target as HTMLInputElement).value);
-  labController.applyMemberPropertyChange({ slackPct: val, prestressPct: 0 }, false);
+  labController.applyMemberPropertyChange({ slackPct: val, prestressPct: val > 0 ? 0 : undefined }, false);
 }
 
 function onPrestressInput(e: Event): void {
   const val = Number((e.target as HTMLInputElement).value);
-  labController.applyMemberPropertyChange({ prestressPct: val, slackPct: 0 }, false);
+  labController.applyMemberPropertyChange({ prestressPct: val, slackPct: val > 0 ? 0 : undefined }, false);
 }
 
 function onSliderStart(): void {
@@ -251,14 +260,12 @@ function onSliderStart(): void {
       </div>
     </section>
 
-    <!-- 2. Context-Aware Member Properties + 2-Column Visual Material Swatch Cards -->
-    <section class="panel-card props-card" :class="isSelectionContext ? 'ctx-selected' : 'ctx-brush'">
-      <div class="prop-context-banner" :class="isSelectionContext ? 'banner-selected' : 'banner-brush'">
+    <!-- 2. Engineering Member Mechanical Properties + Full-Width Single-Column Material Cards -->
+    <section class="panel-card props-card" :class="isSelectionContext ? 'ctx-selected' : 'ctx-default'">
+      <div class="prop-context-banner" :class="isSelectionContext ? 'banner-selected' : 'banner-default'">
         <div class="ctx-title">
-          <span class="ctx-dot"></span>
-          <strong id="member-prop-title">
-            {{ isSelectionContext ? `已选构件属性 (${editorStore.selectedMemberCount} 根)` : '新建默认画笔' }}
-          </strong>
+          <strong id="member-prop-title">2. 构件力学属性</strong>
+          <span v-if="isSelectionContext" class="ctx-sel-tag mono">已选 {{ editorStore.selectedMemberCount }} 根</span>
         </div>
         <button
           id="btn-select-same-mat"
@@ -273,26 +280,24 @@ function onSliderStart(): void {
       <div class="props-body">
         <div class="form-row">
           <div class="label-split">
-            <label>材料与线型（悬停查看详情）</label>
+            <label>材料类型</label>
             <span v-if="editorStore.propMaterialId === 'mixed'" class="pill-muted">混合材质</span>
           </div>
-          <div class="material-grid" id="material-card-grid">
+          <div class="material-list" id="material-card-grid">
             <button
               v-for="mat in materialCards"
               :key="mat.id"
-              class="mat-card"
+              class="mat-row-card"
               :class="{ active: editorStore.propMaterialId === mat.id }"
               :data-material-id="mat.id"
-              :title="mat.tooltip"
               @click="onSelectMaterial(mat.id)"
             >
               <span class="mat-swatch" :class="`swatch-${mat.lineStyle}`" :style="{ '--mat-c': mat.swatchColor }"></span>
-              <span class="mat-info">
-                <strong class="mat-name">{{ mat.shortName }}</strong>
-                <span class="mat-meta mono">{{ mat.badge }}</span>
-              </span>
+              <span class="mat-full-name">{{ mat.fullName }}</span>
+              <span class="mat-modulus mono">{{ mat.modulusLabel }}</span>
             </button>
           </div>
+          <div id="material-desc" class="material-desc-box">{{ activeMaterialDescription }}</div>
         </div>
 
         <div class="form-row">
@@ -333,12 +338,13 @@ function onSliderStart(): void {
           <div id="lbl-section-props" class="field-hint mono">{{ editorStore.propSectionSummary }}</div>
         </div>
 
-        <div v-if="!editorStore.propIsCable" class="checkbox-row" id="row-deck-flag">
+        <div v-if="editorStore.scene === 'bridge' && !editorStore.propIsCable" class="checkbox-row" id="row-deck-flag">
           <label>
             <input
               id="chk-is-deck"
               type="checkbox"
               :checked="editorStore.propIsDeck"
+              :indeterminate="editorStore.propIsDeckIndeterminate"
               @change="onDeckChange"
             />
             <span>标记为桥面承重构件 (Deck)</span>
@@ -674,24 +680,15 @@ function onSliderStart(): void {
   border-bottom: 1px solid var(--border);
 }
 
-.banner-brush {
-  background: rgba(100, 116, 139, 0.18);
-  color: #cbd5e1;
-}
-
-.banner-brush .ctx-dot {
-  background: #94a3b8;
+.banner-default {
+  background: transparent;
+  color: var(--text-main);
 }
 
 .banner-selected {
-  background: rgba(2, 132, 199, 0.28);
+  background: rgba(2, 132, 199, 0.24);
   color: #e0f2fe;
   border-bottom-color: rgba(56, 189, 248, 0.45);
-}
-
-.banner-selected .ctx-dot {
-  background: #38bdf8;
-  box-shadow: 0 0 6px #38bdf8;
 }
 
 .ctx-title {
@@ -700,29 +697,32 @@ function onSliderStart(): void {
   gap: 6px;
 }
 
-.ctx-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  flex-shrink: 0;
+.ctx-sel-tag {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.24);
+  border: 1px solid rgba(56, 189, 248, 0.55);
+  color: #7dd3fc;
 }
 
 .props-body {
   padding: 10px;
 }
 
-/* 2-Column Visual Material Swatch Cards */
-.material-grid {
-  display: grid;
-  grid-template-columns: repeat(2, 1fr);
-  gap: 5px;
+/* Single-Column Full-Width Engineering Material Cards */
+.material-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
 }
 
-.mat-card {
+.mat-row-card {
   display: flex;
   align-items: center;
   gap: 7px;
-  padding: 6px 7px;
+  width: 100%;
+  padding: 5px 8px;
   border-radius: 5px;
   background: var(--bg-elev);
   border: 1px solid var(--border);
@@ -732,20 +732,21 @@ function onSliderStart(): void {
   transition: all 0.12s;
 }
 
-.mat-card:hover {
+.mat-row-card:hover {
   border-color: var(--border-hi);
   background: #233144;
 }
 
-.mat-card.active {
+.mat-row-card.active {
   background: rgba(56, 189, 248, 0.18);
   border-color: var(--accent);
+  color: #f0f9ff;
 }
 
 .mat-swatch {
   width: 18px;
-  height: 18px;
-  border-radius: 4px;
+  height: 16px;
+  border-radius: 3px;
   flex-shrink: 0;
   position: relative;
   background: rgba(9, 13, 19, 0.65);
@@ -762,13 +763,13 @@ function onSliderStart(): void {
 }
 
 .swatch-solid::after {
-  height: 5px;
+  height: 4.5px;
   border-radius: 2px;
   background: var(--mat-c);
 }
 
 .swatch-brittle::after {
-  height: 5px;
+  height: 4.5px;
   border-radius: 1px;
   background: repeating-linear-gradient(
     -45deg,
@@ -789,23 +790,33 @@ function onSliderStart(): void {
   border-top: 2.5px dotted var(--mat-c);
 }
 
-.mat-info {
-  display: flex;
-  flex-direction: column;
+.mat-full-name {
+  flex: 1;
   min-width: 0;
-  line-height: 1.2;
-}
-
-.mat-name {
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 600;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  line-height: 1.3;
+  word-break: break-word;
 }
 
-.mat-meta {
-  font-size: 9.5px;
+.mat-modulus {
+  flex-shrink: 0;
+  font-size: 10px;
   color: var(--text-muted);
+}
+
+.mat-row-card.active .mat-modulus {
+  color: #7dd3fc;
+}
+
+.material-desc-box {
+  margin-top: 6px;
+  padding: 6px 8px;
+  border-radius: 5px;
+  background: rgba(9, 13, 19, 0.55);
+  border: 1px solid rgba(38, 52, 71, 0.85);
+  font-size: 11px;
+  color: var(--text-muted);
+  line-height: 1.45;
 }
 </style>

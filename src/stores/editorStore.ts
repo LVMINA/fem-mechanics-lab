@@ -42,6 +42,7 @@ export interface EditorStateSyncPayload {
   propSizeMixed: boolean;
   propSizeRangeText: string;
   propIsDeck: boolean;
+  propIsDeckIndeterminate: boolean;
   propIsCable: boolean;
   propHasAnyCable: boolean;
   propSlackPct: number;
@@ -106,6 +107,7 @@ export const useEditorStore = defineStore('editor', {
     propSizeMixed: false,
     propSizeRangeText: '85 mm',
     propIsDeck: false,
+    propIsDeckIndeterminate: false,
     propIsCable: false,
     propHasAnyCable: false,
     propSlackPct: 0,
