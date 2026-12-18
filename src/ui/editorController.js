@@ -41,7 +41,16 @@ export class CanvasEditorController {
     this.axisMirror = null; // { subgraph, axisX }
     this.arcState = null;   // { p1, p2, rise, segments }
 
+    this._ac = new AbortController();
     this._bindEvents();
+  }
+
+  destroy() {
+    this._ac.abort();
+    this.dragging = null;
+    this.ghostStamp = null;
+    this.axisMirror = null;
+    this.arcState = null;
   }
 
   setTool(tool) {
@@ -343,7 +352,8 @@ export class CanvasEditorController {
   }
 
   _bindEvents() {
-    this.canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+    const sig = this._ac.signal;
+    this.canvas.addEventListener('contextmenu', (e) => e.preventDefault(), { signal: sig });
 
     this.canvas.addEventListener('pointerdown', (e) => {
       const pos = this._getMousePos(e);
@@ -643,7 +653,7 @@ export class CanvasEditorController {
           });
         }
       }
-    });
+    }, { signal: sig });
 
     this.canvas.addEventListener('pointermove', (e) => {
       const pos = this._getMousePos(e);
@@ -779,7 +789,7 @@ export class CanvasEditorController {
       if (this.tool === 'node' || this.tool === 'member' || this.tool === 'arc') {
         this.cb.onPreviewChange(this.getPreview());
       }
-    });
+    }, { signal: sig });
 
     const finishDrag = () => {
       if (!this.dragging) return;
@@ -821,8 +831,8 @@ export class CanvasEditorController {
         this.cb.onPreviewChange(this.getPreview());
       }
     };
-    this.canvas.addEventListener('pointerup', finishDrag);
-    this.canvas.addEventListener('pointercancel', finishDrag);
+    this.canvas.addEventListener('pointerup', finishDrag, { signal: sig });
+    this.canvas.addEventListener('pointercancel', finishDrag, { signal: sig });
     this.canvas.addEventListener('pointerleave', () => {
       this.cursorWorld = null;
       this.snapTargetNodeId = null;
@@ -831,7 +841,7 @@ export class CanvasEditorController {
       if (!this.pendingMemberNodeId) {
         this.cb.onPreviewChange(null);
       }
-    });
+    }, { signal: sig });
 
     this.canvas.addEventListener(
       'wheel',
@@ -849,7 +859,7 @@ export class CanvasEditorController {
         this.renderer.camera.centerY += before.y - after.y;
         this.cb.onRenderRequest();
       },
-      { passive: false }
+      { passive: false, signal: sig }
     );
   }
 

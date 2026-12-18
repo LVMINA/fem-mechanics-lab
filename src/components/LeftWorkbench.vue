@@ -1,0 +1,811 @@
+<script setup lang="ts">
+import { computed, ref } from 'vue';
+import { MATERIAL_LIST } from '../core/materials.js';
+import { useEditorStore, type EditTool } from '../stores/editorStore';
+import { useTelemetryStore } from '../stores/telemetryStore';
+import { labController } from '../bridge/labController';
+import type { SupportType } from '../core/schema';
+
+const editorStore = useEditorStore();
+const telemetryStore = useTelemetryStore();
+
+// Loading card supports collapse/expand to free vertical space
+const loadingCollapsed = ref(false);
+
+const compactTools: Array<{
+  id: EditTool;
+  icon: string;
+  key: string;
+  title: string;
+  danger?: boolean;
+}> = [
+  { id: 'select', icon: '⌖', key: '1', title: '选择/探针/拖动节点/框选多选 (快捷键 1)' },
+  { id: 'node', icon: '◉', key: '2', title: '添加节点：点击网格放置，点击杆件自动插点 (快捷键 2)' },
+  { id: 'member', icon: '╱', key: '3', title: '连接构件：连接节点生成梁-杆或拉索 (快捷键 3)' },
+  { id: 'arc', icon: '⌒', key: '7', title: '两点生弧：点起点→终点→拉拱高/垂度生成弧拱或悬索 (快捷键 7)' },
+  { id: 'support', icon: '△', key: '4', title: '布置支座：点击节点赋予/切换约束 (快捷键 4)' },
+  { id: 'joint', icon: '◎', key: '6', title: '刚/铰节点：切换刚性焊接与铰接销轴 M=0 (快捷键 6)' },
+  { id: 'delete', icon: '✕', key: '5', title: '删除节点或构件 (快捷键 5)', danger: true },
+];
+
+const supportOptions: Array<{ id: SupportType; label: string; title: string }> = [
+  { id: 'pin', label: '固定铰', title: '约束 ux, uy (可转动)' },
+  { id: 'roller', label: '滑动', title: '仅约束 uy (可水平滑动)' },
+  { id: 'fixed', label: '全固定', title: '约束 ux, uy, θz (刚接固定)' },
+  { id: 'none', label: '清除', title: '移除支座约束' },
+];
+
+interface MaterialCardMeta {
+  id: string;
+  shortName: string;
+  badge: string;
+  swatchColor: string;
+  lineStyle: 'solid' | 'brittle' | 'cable' | 'rope';
+  tooltip: string;
+}
+
+const MATERIAL_VISUALS: Record<string, { color: string; line: 'solid' | 'brittle' | 'cable' | 'rope'; badge: string }> = {
+  steel: { color: '#38bdf8', line: 'solid', badge: '200 GPa · 韧' },
+  brittle: { color: '#fb7185', line: 'brittle', badge: '48 GPa · 脆' },
+  aluminum: { color: '#cbd5e1', line: 'solid', badge: '70 GPa · 轻' },
+  timber: { color: '#d97706', line: 'solid', badge: '14 GPa · 柔' },
+  'cable-steel': { color: '#22d3ee', line: 'cable', badge: '185 GPa · 索' },
+  'rope-nylon': { color: '#a78bfa', line: 'rope', badge: '4.5 GPa · 绳' },
+};
+
+const materialCards = computed<MaterialCardMeta[]>(() =>
+  (MATERIAL_LIST as Array<any>).map((m) => {
+    const vis = MATERIAL_VISUALS[m.id] || { color: '#94a3b8', line: 'solid' as const, badge: '' };
+    return {
+      id: m.id,
+      shortName: m.shortName,
+      badge: vis.badge,
+      swatchColor: vis.color,
+      lineStyle: vis.line,
+      tooltip: `${m.name}\n${m.description}`,
+    };
+  })
+);
+
+const isSelectionContext = computed(() => editorStore.selectedMemberCount > 0);
+
+const bridgeLoadPct = computed(() => {
+  const span = Math.max(0.1, editorStore.spanEnd - editorStore.spanStart);
+  return Math.round(((editorStore.loadX - editorStore.spanStart) / span) * 100);
+});
+
+const pressSvgData = computed(() => {
+  const chart = telemetryStore.pressChart;
+  if (!chart || chart.history.length < 2) return null;
+  const w = 240;
+  const h = 92;
+  const padL = 32;
+  const padB = 18;
+  const padT = 8;
+  const padR = 8;
+  const plotW = w - padL - padR;
+  const plotH = h - padT - padB;
+
+  const maxStroke = Math.max(0.02, chart.maxStrokeMm / 1000, ...chart.history.map((p) => p.stroke));
+  const maxForce = Math.max(100e3, ...chart.history.map((p) => p.force)) * 1.1;
+
+  const points = chart.history
+    .map((pt) => {
+      const x = padL + (pt.stroke / maxStroke) * plotW;
+      const y = padT + plotH - (pt.force / maxForce) * plotH;
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    })
+    .join(' ');
+
+  const last = chart.history[chart.history.length - 1];
+  const cx = padL + (last.stroke / maxStroke) * plotW;
+  const cy = padT + plotH - (last.force / maxForce) * plotH;
+
+  return {
+    w,
+    h,
+    padL,
+    padB,
+    padT,
+    padR,
+    plotH,
+    points,
+    cx: cx.toFixed(1),
+    cy: cy.toFixed(1),
+    maxForceLabel: `${(maxForce / 1000).toFixed(0)}kN`,
+    maxStrokeLabel: `${(maxStroke * 1000).toFixed(0)}mm`,
+  };
+});
+
+function onSelectMaterial(matId: string): void {
+  labController.applyMemberPropertyChange({ materialId: matId }, true);
+}
+
+function onSizeInput(e: Event): void {
+  const val = Number((e.target as HTMLInputElement).value);
+  labController.applyMemberPropertyChange({ sizeMm: val }, false);
+}
+
+function onDeckChange(e: Event): void {
+  labController.applyMemberPropertyChange({ isDeck: (e.target as HTMLInputElement).checked }, true);
+}
+
+function onSlackInput(e: Event): void {
+  const val = Number((e.target as HTMLInputElement).value);
+  labController.applyMemberPropertyChange({ slackPct: val, prestressPct: 0 }, false);
+}
+
+function onPrestressInput(e: Event): void {
+  const val = Number((e.target as HTMLInputElement).value);
+  labController.applyMemberPropertyChange({ prestressPct: val, slackPct: 0 }, false);
+}
+
+function onSliderStart(): void {
+  labController.recordBlueprintUndoCheckpoint();
+}
+</script>
+
+<template>
+  <aside class="dock dock-left">
+    <!-- 1. Compact Single-Row CAD Modeling Tool Strip -->
+    <section class="panel-card">
+      <div class="panel-header">
+        <h3>1. 结构搭建工具</h3>
+        <div class="mini-actions">
+          <button
+            id="btn-undo"
+            class="btn-icon"
+            :disabled="!editorStore.canUndo"
+            :title="`撤销 (Ctrl+Z)${editorStore.undoCount ? ` · 剩余 ${editorStore.undoCount} 步` : ''}`"
+            @click="labController.undo()"
+          >
+            ↶
+          </button>
+          <button
+            id="btn-redo"
+            class="btn-icon"
+            :disabled="!editorStore.canRedo"
+            :title="`重做 (Ctrl+Y / Ctrl+Shift+Z)${editorStore.redoCount ? ` · 可重做 ${editorStore.redoCount} 步` : ''}`"
+            @click="labController.redo()"
+          >
+            ↷
+          </button>
+        </div>
+      </div>
+
+      <!-- Single-row compact icon bar -->
+      <div class="tool-strip" id="tool-grid">
+        <button
+          v-for="t in compactTools"
+          :key="t.id"
+          class="tool-icon-btn"
+          :class="{ active: editorStore.activeTool === t.id, 'tool-danger': t.danger }"
+          :data-tool="t.id"
+          :title="t.title"
+          @click="labController.setTool(t.id)"
+        >
+          <span class="ti-sym">{{ t.icon }}</span>
+          <span class="ti-key mono">{{ t.key }}</span>
+        </button>
+      </div>
+
+      <!-- Conditional Support Brush Bar -->
+      <div v-if="editorStore.activeTool === 'support'" id="support-brush-bar" class="sub-bar">
+        <span class="sub-label">支座：</span>
+        <div class="seg-group" id="support-brush-group">
+          <button
+            v-for="sp in supportOptions"
+            :key="sp.id"
+            class="seg-btn"
+            :class="{ active: editorStore.supportBrush === sp.id }"
+            :data-support="sp.id"
+            :title="sp.title"
+            @click="labController.setSupportBrush(sp.id)"
+          >
+            {{ sp.label }}
+          </button>
+        </div>
+      </div>
+
+      <!-- Compact CAD Duplication / Mirror & Assist Toggles -->
+      <div class="quick-pos-row" style="margin-top: 7px">
+        <button
+          id="btn-ghost-dup"
+          class="btn-chip"
+          title="将选中构件生成跟随鼠标的虚影印章，按 H/V 翻转、Q/E 旋转、Shift+左键连续盖章 (Ctrl+D)"
+          @click="labController.triggerGhostDuplicate()"
+        >
+          ⧉ 虚影复制
+        </button>
+        <button
+          id="btn-axis-mirror"
+          class="btn-chip"
+          title="指定画布对称轴，实时预览并落盘轴对称镜像结构，自动合并轴上节点 (M)"
+          @click="labController.triggerAxisMirror()"
+        >
+          ⫴ 镜像复制
+        </button>
+      </div>
+
+      <div class="checkbox-row">
+        <div class="check-pair">
+          <label title="吸附至 0.5m 工程网格（拖动时按住 Alt 可临时微调）">
+            <input
+              id="chk-snap"
+              type="checkbox"
+              :checked="editorStore.snapEnabled"
+              @change="labController.setSnapEnabled(($event.target as HTMLInputElement).checked)"
+            />
+            <span>网格吸附 (0.5m)</span>
+          </label>
+          <label title="连接构件时自动以前一终点作为下一段起点，短按右键或 Esc 断链">
+            <input
+              id="chk-continuous"
+              type="checkbox"
+              :checked="editorStore.continuousChain"
+              @change="labController.setContinuousChain(($event.target as HTMLInputElement).checked)"
+            />
+            <span>连续连杆</span>
+          </label>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. Context-Aware Member Properties + 2-Column Visual Material Swatch Cards -->
+    <section class="panel-card props-card" :class="isSelectionContext ? 'ctx-selected' : 'ctx-brush'">
+      <div class="prop-context-banner" :class="isSelectionContext ? 'banner-selected' : 'banner-brush'">
+        <div class="ctx-title">
+          <span class="ctx-dot"></span>
+          <strong id="member-prop-title">
+            {{ isSelectionContext ? `已选构件属性 (${editorStore.selectedMemberCount} 根)` : '新建默认画笔' }}
+          </strong>
+        </div>
+        <button
+          id="btn-select-same-mat"
+          class="btn-link"
+          title="选中所有与当前材质相同的构件，便于批量改截面/换材"
+          @click="labController.selectSameMaterial()"
+        >
+          全选同材
+        </button>
+      </div>
+
+      <div class="props-body">
+        <div class="form-row">
+          <div class="label-split">
+            <label>材料与线型（悬停查看详情）</label>
+            <span v-if="editorStore.propMaterialId === 'mixed'" class="pill-muted">混合材质</span>
+          </div>
+          <div class="material-grid" id="material-card-grid">
+            <button
+              v-for="mat in materialCards"
+              :key="mat.id"
+              class="mat-card"
+              :class="{ active: editorStore.propMaterialId === mat.id }"
+              :data-material-id="mat.id"
+              :title="mat.tooltip"
+              @click="onSelectMaterial(mat.id)"
+            >
+              <span class="mat-swatch" :class="`swatch-${mat.lineStyle}`" :style="{ '--mat-c': mat.swatchColor }"></span>
+              <span class="mat-info">
+                <strong class="mat-name">{{ mat.shortName }}</strong>
+                <span class="mat-meta mono">{{ mat.badge }}</span>
+              </span>
+            </button>
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div class="label-split">
+            <label for="rng-size" id="lbl-size-name">
+              {{ editorStore.propIsCable ? '缆绳公称直径 d' : '截面宽度/直径 d' }}
+            </label>
+            <span id="lbl-size" class="mono">{{ editorStore.propSizeRangeText }}</span>
+          </div>
+          <div class="size-control-row">
+            <button
+              id="btn-size-down"
+              class="btn-step"
+              title="将选中构件按自身粗细等比例缩细 10%（保持原有粗细层级）"
+              @click="labController.scaleSelectedMemberSizes(0.9)"
+            >
+              -10%
+            </button>
+            <input
+              id="rng-size"
+              type="range"
+              min="16"
+              max="200"
+              step="2"
+              :value="editorStore.propSizeMm"
+              @pointerdown="onSliderStart"
+              @input="onSizeInput"
+            />
+            <button
+              id="btn-size-up"
+              class="btn-step"
+              title="将选中构件按自身粗细等比例加粗 10%（保持原有粗细层级）"
+              @click="labController.scaleSelectedMemberSizes(1.1)"
+            >
+              +10%
+            </button>
+          </div>
+          <div id="lbl-section-props" class="field-hint mono">{{ editorStore.propSectionSummary }}</div>
+        </div>
+
+        <div v-if="!editorStore.propIsCable" class="checkbox-row" id="row-deck-flag">
+          <label>
+            <input
+              id="chk-is-deck"
+              type="checkbox"
+              :checked="editorStore.propIsDeck"
+              @change="onDeckChange"
+            />
+            <span>标记为桥面承重构件 (Deck)</span>
+          </label>
+        </div>
+
+        <!-- Flexible Cable Split Parameters: Slack vs Prestress -->
+        <div v-if="editorStore.propHasAnyCable" id="cable-params-box" class="cable-params-box">
+          <div class="form-row">
+            <div class="label-split">
+              <label for="rng-cable-slack">松弛余长 (Slack)</label>
+              <span id="lbl-cable-slack" class="mono">+{{ editorStore.propSlackPct }}%</span>
+            </div>
+            <input
+              id="rng-cable-slack"
+              type="range"
+              min="0"
+              max="20"
+              step="0.5"
+              :value="editorStore.propSlackPct"
+              @pointerdown="onSliderStart"
+              @input="onSlackInput"
+            />
+          </div>
+          <div class="form-row">
+            <div class="label-split">
+              <label for="rng-cable-prestress">初始预拉力 (Prestress)</label>
+              <span id="lbl-cable-prestress" class="mono">{{ editorStore.propPrestressKnText }}</span>
+            </div>
+            <input
+              id="rng-cable-prestress"
+              type="range"
+              min="0"
+              max="60"
+              step="1"
+              :value="editorStore.propPrestressPct"
+              @pointerdown="onSliderStart"
+              @input="onPrestressInput"
+            />
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. Collapsible Experiment Loading Controls -->
+    <section
+      class="panel-card collapsible-card"
+      :class="{ collapsed: loadingCollapsed }"
+      id="experiment-control-card"
+    >
+      <div class="panel-header collapsible-header" @click="loadingCollapsed = !loadingCollapsed">
+        <h3 id="exp-ctrl-title">
+          <span class="collapse-chevron">▾</span>
+          {{ editorStore.scene === 'press' ? '3. 压机位移加载控制' : '3. 桥梁载荷布置' }}
+        </h3>
+        <span class="pill-muted mono">
+          {{ editorStore.scene === 'press' ? `${editorStore.pressSpeedMmS} mm/s` : `${editorStore.loadForceKn} kN` }}
+        </span>
+      </div>
+
+      <div class="panel-body">
+        <!-- Bridge Controls -->
+        <div v-if="editorStore.scene === 'bridge'" id="bridge-controls">
+          <div class="form-row">
+            <div class="label-split">
+              <label for="rng-bridge-force">集中载荷大小 P</label>
+              <span id="lbl-bridge-force" class="mono">{{ editorStore.loadForceKn }} kN</span>
+            </div>
+            <input
+              id="rng-bridge-force"
+              type="range"
+              min="0"
+              max="1400"
+              step="10"
+              :value="editorStore.loadForceKn"
+              @pointerdown="onSliderStart"
+              @input="labController.setBridgeForce(Number(($event.target as HTMLInputElement).value))"
+            />
+          </div>
+
+          <div class="form-row">
+            <div class="label-split">
+              <label for="rng-bridge-x">载荷水平位置 x</label>
+              <span id="lbl-bridge-x" class="mono">
+                {{ editorStore.loadX.toFixed(2) }} m ({{ bridgeLoadPct }}%)
+              </span>
+            </div>
+            <input
+              id="rng-bridge-x"
+              type="range"
+              :min="editorStore.spanStart"
+              :max="Math.max(editorStore.spanStart + 1, editorStore.spanEnd)"
+              step="0.1"
+              :value="editorStore.loadX"
+              @pointerdown="onSliderStart"
+              @input="labController.setBridgeLoadX(Number(($event.target as HTMLInputElement).value))"
+            />
+            <div class="quick-pos-row">
+              <button class="btn-chip" data-bridge-frac="0.25" @click="labController.setBridgeLoadFraction(0.25)">
+                1/4 跨 (A)
+              </button>
+              <button class="btn-chip" data-bridge-frac="0.50" @click="labController.setBridgeLoadFraction(0.50)">
+                1/2 跨 (B)
+              </button>
+              <button class="btn-chip" data-bridge-frac="0.75" @click="labController.setBridgeLoadFraction(0.75)">
+                3/4 跨
+              </button>
+            </div>
+          </div>
+
+          <div class="checkbox-row">
+            <label>
+              <input
+                id="chk-moving-load"
+                type="checkbox"
+                :checked="editorStore.movingLoad"
+                @change="labController.setMovingLoad(($event.target as HTMLInputElement).checked)"
+              />
+              <span>启用移动载荷 (沿桥面往返)</span>
+            </label>
+          </div>
+
+          <div v-if="editorStore.movingLoad" class="form-row" id="row-moving-speed">
+            <div class="label-split">
+              <label for="rng-moving-speed">移动速度</label>
+              <span id="lbl-moving-speed" class="mono">{{ editorStore.movingSpeed.toFixed(2) }} m/s</span>
+            </div>
+            <input
+              id="rng-moving-speed"
+              type="range"
+              min="0.5"
+              max="5.0"
+              step="0.25"
+              :value="editorStore.movingSpeed"
+              @pointerdown="onSliderStart"
+              @input="labController.setMovingSpeed(Number(($event.target as HTMLInputElement).value))"
+            />
+          </div>
+
+          <div class="checkbox-row">
+            <label>
+              <input
+                id="chk-self-weight"
+                type="checkbox"
+                :checked="editorStore.includeSelfWeight"
+                @change="labController.setIncludeSelfWeight(($event.target as HTMLInputElement).checked)"
+              />
+              <span>计入构件自重 (重力加速度 9.81 m/s²)</span>
+            </label>
+          </div>
+        </div>
+
+        <!-- Press Controls -->
+        <div v-else id="press-controls">
+          <div class="form-row">
+            <div class="label-split">
+              <label for="rng-press-speed">压头下压速度 v</label>
+              <span id="lbl-press-speed" class="mono">{{ editorStore.pressSpeedMmS }} mm/s</span>
+            </div>
+            <input
+              id="rng-press-speed"
+              type="range"
+              min="2"
+              max="40"
+              step="1"
+              :value="editorStore.pressSpeedMmS"
+              @pointerdown="onSliderStart"
+              @input="labController.setPressSpeed(Number(($event.target as HTMLInputElement).value))"
+            />
+          </div>
+
+          <div class="form-row">
+            <div class="label-split">
+              <label for="rng-press-max-stroke">最大行程 s_max</label>
+              <span id="lbl-press-max-stroke" class="mono">{{ editorStore.maxStrokeMm }} mm</span>
+            </div>
+            <input
+              id="rng-press-max-stroke"
+              type="range"
+              min="40"
+              max="240"
+              step="10"
+              :value="editorStore.maxStrokeMm"
+              @pointerdown="onSliderStart"
+              @input="labController.setPressMaxStroke(Number(($event.target as HTMLInputElement).value))"
+            />
+          </div>
+
+          <div class="form-row">
+            <div class="label-split">
+              <label for="rng-press-manual">手动微调压头位移 δ</label>
+              <span id="lbl-press-manual" class="mono">
+                {{
+                  editorStore.manualStrokeMm !== null
+                    ? `手动 ${editorStore.manualStrokeMm.toFixed(1)} mm`
+                    : `自动 (${(telemetryStore.pressChart?.strokeMm ?? 0).toFixed(1)} mm)`
+                }}
+              </span>
+            </div>
+            <input
+              id="rng-press-manual"
+              type="range"
+              min="0"
+              :max="editorStore.maxStrokeMm"
+              step="0.5"
+              :value="editorStore.manualStrokeMm ?? telemetryStore.pressChart?.strokeMm ?? 0"
+              @input="labController.setPressManualStroke(Number(($event.target as HTMLInputElement).value))"
+            />
+            <div class="quick-pos-row">
+              <button class="btn-chip" id="btn-press-nudge" @click="labController.nudgePressStroke()">
+                +1 mm 单步压
+              </button>
+              <button class="btn-chip" id="btn-press-auto" @click="labController.resumePressAuto()">
+                恢复自动下压
+              </button>
+            </div>
+          </div>
+
+          <div class="form-row">
+            <label>实时载荷-行程曲线 F(δ)</label>
+            <div id="press-chart-box" class="press-chart-box">
+              <svg v-if="pressSvgData" :viewBox="`0 0 ${pressSvgData.w} ${pressSvgData.h}`" class="press-chart-svg">
+                <line
+                  :x1="pressSvgData.padL"
+                  :y1="pressSvgData.padT"
+                  :x2="pressSvgData.padL"
+                  :y2="pressSvgData.padT + pressSvgData.plotH"
+                  stroke="#475569"
+                  stroke-width="1"
+                />
+                <line
+                  :x1="pressSvgData.padL"
+                  :y1="pressSvgData.padT + pressSvgData.plotH"
+                  :x2="pressSvgData.w - pressSvgData.padR"
+                  :y2="pressSvgData.padT + pressSvgData.plotH"
+                  stroke="#475569"
+                  stroke-width="1"
+                />
+                <polyline fill="none" stroke="#38bdf8" stroke-width="1.8" :points="pressSvgData.points" />
+                <circle :cx="pressSvgData.cx" :cy="pressSvgData.cy" r="3.2" fill="#f59e0b" />
+                <text :x="pressSvgData.padL - 3" :y="pressSvgData.padT + 8" fill="#94a3b8" font-size="8" text-anchor="end">
+                  {{ pressSvgData.maxForceLabel }}
+                </text>
+                <text :x="pressSvgData.padL - 3" :y="pressSvgData.padT + pressSvgData.plotH" fill="#94a3b8" font-size="8" text-anchor="end">
+                  0
+                </text>
+                <text :x="pressSvgData.w - pressSvgData.padR" :y="pressSvgData.h - 4" fill="#94a3b8" font-size="8" text-anchor="end">
+                  {{ pressSvgData.maxStrokeLabel }}
+                </text>
+                <text :x="pressSvgData.padL + 4" :y="pressSvgData.h - 4" fill="#94a3b8" font-size="8">行程 δ</text>
+              </svg>
+              <div v-else class="chart-placeholder">启动压机下压后，此处实时绘制载荷-位移曲线 F(δ)</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </aside>
+</template>
+
+<style scoped>
+/* Single-row compact icon tool strip */
+.tool-strip {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 4px;
+}
+
+.tool-icon-btn {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  height: 36px;
+  border-radius: 5px;
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  color: var(--text-main);
+  cursor: pointer;
+  transition: all 0.12s;
+}
+
+.tool-icon-btn:hover {
+  border-color: var(--border-hi);
+  background: #243347;
+}
+
+.tool-icon-btn.active {
+  background: rgba(56, 189, 248, 0.22);
+  border-color: var(--accent);
+  color: #e0f2fe;
+}
+
+.tool-icon-btn.tool-danger.active {
+  background: rgba(239, 68, 68, 0.22);
+  border-color: var(--danger);
+  color: #fecaca;
+}
+
+.ti-sym {
+  font-size: 14px;
+  line-height: 1;
+}
+
+.ti-key {
+  font-size: 9px;
+  color: var(--text-dim);
+  margin-top: 2px;
+  line-height: 1;
+}
+
+.tool-icon-btn.active .ti-key {
+  color: #7dd3fc;
+}
+
+/* Context-distinguished Property Card Top Bar */
+.props-card {
+  padding: 0;
+  overflow: hidden;
+}
+
+.props-card.ctx-selected {
+  border-color: rgba(56, 189, 248, 0.55);
+}
+
+.prop-context-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 7px 10px;
+  font-size: 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.banner-brush {
+  background: rgba(100, 116, 139, 0.18);
+  color: #cbd5e1;
+}
+
+.banner-brush .ctx-dot {
+  background: #94a3b8;
+}
+
+.banner-selected {
+  background: rgba(2, 132, 199, 0.28);
+  color: #e0f2fe;
+  border-bottom-color: rgba(56, 189, 248, 0.45);
+}
+
+.banner-selected .ctx-dot {
+  background: #38bdf8;
+  box-shadow: 0 0 6px #38bdf8;
+}
+
+.ctx-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ctx-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.props-body {
+  padding: 10px;
+}
+
+/* 2-Column Visual Material Swatch Cards */
+.material-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 5px;
+}
+
+.mat-card {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 7px;
+  border-radius: 5px;
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  color: var(--text-main);
+  cursor: pointer;
+  text-align: left;
+  transition: all 0.12s;
+}
+
+.mat-card:hover {
+  border-color: var(--border-hi);
+  background: #233144;
+}
+
+.mat-card.active {
+  background: rgba(56, 189, 248, 0.18);
+  border-color: var(--accent);
+}
+
+.mat-swatch {
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  flex-shrink: 0;
+  position: relative;
+  background: rgba(9, 13, 19, 0.65);
+  border: 1px solid rgba(148, 163, 184, 0.25);
+}
+
+.mat-swatch::after {
+  content: '';
+  position: absolute;
+  left: 2px;
+  right: 2px;
+  top: 50%;
+  transform: translateY(-50%);
+}
+
+.swatch-solid::after {
+  height: 5px;
+  border-radius: 2px;
+  background: var(--mat-c);
+}
+
+.swatch-brittle::after {
+  height: 5px;
+  border-radius: 1px;
+  background: repeating-linear-gradient(
+    -45deg,
+    var(--mat-c),
+    var(--mat-c) 3px,
+    rgba(15, 23, 42, 0.85) 3px,
+    rgba(15, 23, 42, 0.85) 5px
+  );
+}
+
+.swatch-cable::after {
+  height: 0;
+  border-top: 2.5px dashed var(--mat-c);
+}
+
+.swatch-rope::after {
+  height: 0;
+  border-top: 2.5px dotted var(--mat-c);
+}
+
+.mat-info {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  line-height: 1.2;
+}
+
+.mat-name {
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mat-meta {
+  font-size: 9.5px;
+  color: var(--text-muted);
+}
+</style>

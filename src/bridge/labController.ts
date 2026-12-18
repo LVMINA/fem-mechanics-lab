@@ -1,122 +1,1513 @@
 import { markRaw } from 'vue';
-import { MechanicsLabApp } from './legacyWorkbench.js';
+import { FrameFemBackend } from '../core/fem/index.js';
+import { FemCanvasRenderer } from '../core/canvas/index.js';
+import { IndustrialDropHammerBackendStub } from '../solvers/continuumRoadmap.js';
+import { EXPERIMENT_STATIONS } from '../experiments/experimentTypes.js';
+import { getDefaultPreset, getPresetById } from '../experiments/presets.js';
+import { getMaterial, computeSectionProps } from '../core/materials.js';
+import {
+  createEmptyBlueprint,
+  deepClone,
+  extractSelectionSubgraph,
+} from '../core/blueprint.js';
+import { captureRunSnapshot, computeComparisonDiff } from '../core/snapshot.js';
+import { getMemberDisplayColor } from '../ui/colormaps.js';
+import { CanvasEditorController } from '../ui/editorController.js';
+import { BlueprintHistoryStack } from '../core/history';
 import {
   createSaveEnvelope,
   type ExperimentType,
+  type FailureMode,
   type LabBlueprint,
   type SaveFileEnvelope,
+  type SolverMode,
+  type SupportType,
 } from '../core/schema';
+import type {
+  EditTool,
+  EditorStateSyncPayload,
+  ViewMode,
+} from '../stores/editorStore';
+import type {
+  CompareDiffTelemetry,
+  FailureEventTelemetry,
+  InspectorMemberTelemetry,
+  InspectorNodeTelemetry,
+  TelemetrySnapshotPayload,
+} from '../stores/telemetryStore';
 
-export interface EditorSummary {
-  scene: ExperimentType;
-  blueprintName: string;
-  nodeCount: number;
-  memberCount: number;
-  simPhase: 'editing' | 'running' | 'paused';
+const FIXED_DT = 1 / 60; // Strict fixed physical timestep (decoupled from playback speed!)
+const TELEMETRY_INTERVAL_MS = 55; // ~18 Hz throttled read-only telemetry push while running
+
+const STATUS_LABELS: Record<string, { text: string; cls: string }> = {
+  intact: { text: '弹性完好', cls: 'badge-ok' },
+  slack: { text: '缆绳松弛 (0 kN)', cls: 'badge-info' },
+  yielding: { text: '正在塑性屈服', cls: 'badge-warn' },
+  buckled: { text: '受压屈曲', cls: 'badge-danger' },
+  fractured: { text: '已断裂卸载', cls: 'badge-critical' },
+};
+
+const SUPPORT_LABELS: Record<string, string> = {
+  none: '自由节点 (无约束)',
+  pin: '固定铰支座 (约束 ux, uy)',
+  roller: '滑动/滚动支座 (约束 uy)',
+  fixed: '全固定支座 (约束 ux, uy, θz)',
+};
+
+export interface LabBridgeHooks {
+  onEditorSync: (payload: EditorStateSyncPayload) => void;
+  onTelemetrySync: (payload: TelemetrySnapshotPayload) => void;
+  onToast: (message: string) => void;
+  onOpenRoadmap?: (stationId: string) => void;
+  onCloseModals?: () => void;
 }
 
-interface LegacyAppHandle {
-  backend: object;
-  renderer: object;
-  editor: object;
-  history: object;
-  setModalBlocked(blocked: boolean): void;
-  destroy(): void;
-  getEditorSummary(): EditorSummary;
-  exportBlueprint(): LabBlueprint;
-  importBlueprintCleanly(bp: LabBlueprint): void;
-  resetSimulationCleanly(): void;
+interface HitTarget {
+  type: 'member' | 'node';
+  id: string;
+}
+
+function isEditableElement(el: Element | EventTarget | null): boolean {
+  if (!el || !(el instanceof HTMLElement)) return false;
+  const tag = el.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  if (el.isContentEditable) return true;
+  return false;
 }
 
 /**
- * Single non-reactive glue layer between Vue 3 UI shell and the pure JS FEM/Canvas engine.
+ * Single non-reactive glue layer between Vue 3 components / Pinia stores and the pure JS FEM/Canvas engine.
  *
  * RED LINE ENFORCEMENT:
- * Every reference to the FEM solver, Canvas renderer, Editor controller, and 60fps simulation state
- * is wrapped with `markRaw()` and kept strictly inside this non-reactive controller class.
+ * - Holds solver (`FrameFemBackend`), renderer (`FemCanvasRenderer`), editor (`CanvasEditorController`),
+ *   history (`BlueprintHistoryStack`), and live frame state strictly inside `markRaw()` non-reactive fields.
+ * - Never exposes `Float64Array` or 60fps per-node geometry arrays to Vue reactivity.
+ * - Pushes throttled (~18 Hz) read-only telemetry snapshots to `telemetryStore` while running, and immediate
+ *   snapshots on discrete user actions (pause, step, reset, hover/select, snapshot A).
  */
 class LabController {
-  private app: LegacyAppHandle | null = null;
+  private backend: any = markRaw(new FrameFemBackend());
+  private history: BlueprintHistoryStack<LabBlueprint> = markRaw(new BlueprintHistoryStack<LabBlueprint>(50));
+  private renderer: any = null;
+  private editor: any = null;
+  private resizeObserver: ResizeObserver | null = null;
+  private canvasEl: HTMLCanvasElement | null = null;
+  private hooks: LabBridgeHooks | null = null;
 
-  mount(onStateSync?: (summary: EditorSummary) => void): void {
-    if (this.app) {
-      this.unmount();
-    }
-    const rawInstance = new MechanicsLabApp({
-      onStateSync: (summary: EditorSummary) => {
-        if (onStateSync) onStateSync(summary);
-      },
-    }) as unknown as LegacyAppHandle;
+  private experimentType: ExperimentType = 'bridge';
+  private blueprint: LabBlueprint = deepClone(getDefaultPreset('bridge'));
+  private simPhase: 'editing' | 'running' | 'paused' = 'editing';
+  private timeScale = 1.0;
+  private simAccum = 0;
 
-    // Isolate engine object graph from Vue Proxy tracking completely
-    markRaw(rawInstance.backend);
-    markRaw(rawInstance.renderer);
-    markRaw(rawInstance.editor);
-    markRaw(rawInstance.history);
-    this.app = markRaw(rawInstance);
+  // Visualization & display settings
+  private viewMode: ViewMode = 'utilization';
+  private deformScale = 15;
+  private autoTrueScaleOnFracture = true;
+  private autoScaledThisRun = false;
+  private showReactions = true;
+  private showUndeformed = true;
+  private showGhost = false;
+  private showIds = false;
+  private showWarningGlow = true;
 
-    // Expose non-reactive debug handle on window for diagnostics
-    (window as unknown as { feLabApp?: LegacyAppHandle }).feLabApp = this.app;
+  // Interaction & editing state (non-reactive raw)
+  private hoveredItem: HitTarget | null = null;
+  private selectedItem: HitTarget | null = null;
+  private selectedMemberIds = new Set<string>();
+  private clipboardSubgraph: any = null;
+  private editorPreview: any = null;
+  private baselineSnapshot: any = null;
+  private modalBlocked = false;
 
-    if (onStateSync) {
-      onStateSync(this.app.getEditorSummary());
-    }
+  private newMemberDefaults = {
+    materialId: 'steel',
+    sizeMm: 85,
+    isDeck: false,
+    slackPct: 0,
+    prestressPct: 0,
+  };
+
+  // Loop & listener handles
+  private rafId = 0;
+  private lastRafTs = 0;
+  private lastTelemetryPushTs = 0;
+  private toastTimer: ReturnType<typeof setTimeout> | null = null;
+  private onKeyDownHandler: ((e: KeyboardEvent) => void) | null = null;
+  private mounted = false;
+
+  constructor() {
+    this._reinitBackendFromBlueprint();
   }
 
-  unmount(): void {
-    if (!this.app) return;
-    this.app.destroy();
-    this.app = null;
+  mountCanvas(canvas: HTMLCanvasElement, hooks: LabBridgeHooks): void {
+    this.unmountCanvas();
+
+    this.canvasEl = canvas;
+    this.hooks = hooks;
+    this.renderer = markRaw(new FemCanvasRenderer(canvas));
+
+    this.editor = markRaw(
+      new CanvasEditorController(canvas, this.renderer, {
+        getContext: () => ({
+          blueprint: this.blueprint,
+          frameState: this.backend.getFrameState(),
+          deformScale: this.deformScale,
+          isEditAllowed: this.simPhase === 'editing',
+        }),
+        getNewMemberDefaults: () => ({ ...this.newMemberDefaults }),
+        onHover: (hit: HitTarget | null) => {
+          const prevKey = this.hoveredItem ? `${this.hoveredItem.type}:${this.hoveredItem.id}` : '';
+          const nextKey = hit ? `${hit.type}:${hit.id}` : '';
+          this.hoveredItem = hit;
+          if (prevKey !== nextKey) {
+            this.pushTelemetryNow();
+          }
+        },
+        onSelect: (sel: HitTarget | null, mode: 'replace' | 'toggle' | 'subtract' = 'replace') => {
+          if (sel?.type === 'member') {
+            if (mode === 'toggle') {
+              if (this.selectedMemberIds.has(sel.id)) {
+                this.selectedMemberIds.delete(sel.id);
+              } else {
+                this.selectedMemberIds.add(sel.id);
+              }
+              const lastId = Array.from(this.selectedMemberIds).pop() || null;
+              this.selectedItem = lastId ? { type: 'member', id: lastId } : null;
+            } else if (mode === 'subtract') {
+              this.selectedMemberIds.delete(sel.id);
+              const lastId = Array.from(this.selectedMemberIds).pop() || null;
+              this.selectedItem = lastId ? { type: 'member', id: lastId } : null;
+            } else {
+              this.selectedMemberIds = new Set([sel.id]);
+              this.selectedItem = sel;
+            }
+          } else {
+            this.selectedMemberIds.clear();
+            this.selectedItem = sel;
+          }
+          this.pushEditorState();
+          this.pushTelemetryNow();
+        },
+        onBoxSelect: (memberIds: string[], mode: 'replace' | 'add' | 'subtract') => {
+          if (mode === 'replace') {
+            this.selectedMemberIds = new Set(memberIds);
+          } else if (mode === 'add') {
+            for (const id of memberIds) this.selectedMemberIds.add(id);
+          } else if (mode === 'subtract') {
+            for (const id of memberIds) this.selectedMemberIds.delete(id);
+          }
+          const firstId = Array.from(this.selectedMemberIds)[0] || null;
+          this.selectedItem = firstId ? { type: 'member', id: firstId } : null;
+          this.pushEditorState();
+          this.pushTelemetryNow();
+
+          const count = this.selectedMemberIds.size;
+          if (mode === 'add') {
+            this._showToast(`框选增选：已选中 ${count} 根构件`);
+          } else if (mode === 'subtract') {
+            this._showToast(`框选减选：当前剩余 ${count} 根选中构件`);
+          } else if (count > 0) {
+            this._showToast(`已框选 ${count} 根构件（可用 -10% / +10% 等比调粗细）`);
+          }
+        },
+        onToast: (msg: string) => this._showToast(msg),
+        onPreviewChange: (prev: any) => {
+          this.editorPreview = prev;
+          this.pushEditorState();
+        },
+        onRenderRequest: () => {},
+        onRequireEditMode: () => {
+          this.resetToBlueprint(false);
+          this._showToast('已自动重置至初始蓝图，可以继续编辑结构');
+        },
+        onMutateBlueprint: (mutator: (bp: LabBlueprint) => any) => {
+          const before = deepClone(this.blueprint);
+          const result = mutator(this.blueprint);
+          if (result === null) return;
+          this.history.push(before);
+          if (result && 'select' in result) {
+            this.selectedItem = result.select;
+            this.selectedMemberIds =
+              result.select?.type === 'member' ? new Set([result.select.id]) : new Set();
+          }
+          if (result && result.selectMembers) {
+            this.selectedMemberIds = new Set(result.selectMembers);
+            const first = result.selectMembers[0] || null;
+            this.selectedItem = first ? { type: 'member', id: first } : null;
+          }
+          if (result && result.toast) {
+            this._showToast(result.toast);
+          }
+          this._reinitBackendFromBlueprint();
+          this.pushEditorState();
+          this.pushTelemetryNow();
+        },
+        onBeginDragNode: () => {
+          this.history.push(deepClone(this.blueprint));
+        },
+        onDragNode: (nodeId: string, wx: number, wy: number) => {
+          const node = this.blueprint.nodes.find((n) => n.id === nodeId);
+          if (!node) return;
+          node.x = wx;
+          node.y = wy;
+          this._reinitBackendFromBlueprint();
+          this.pushEditorState();
+          this.pushTelemetryNow();
+        },
+        onDragBridgeLoad: (wx: number) => {
+          if (this.experimentType !== 'bridge') return;
+          const spanStart = this.blueprint.config.spanStart ?? 0;
+          const spanEnd = this.blueprint.config.spanEnd ?? 12;
+          const clamped = Math.round(Math.max(spanStart, Math.min(spanEnd, wx)) * 20) / 20;
+          this.blueprint.config.loadX = clamped;
+          this.blueprint.config.movingLoad = false;
+          this.backend.updateRuntimeConfig({ loadX: clamped, movingLoad: false });
+          if (this.simPhase === 'paused') {
+            for (let i = 0; i < 6; i++) this.backend.step(FIXED_DT);
+          }
+          this.pushEditorState();
+          this.pushTelemetryNow();
+        },
+      })
+    );
+
+    // ResizeObserver cleans up cleanly on unmount & HMR
+    const container = canvas.parentElement || canvas;
+    if (typeof ResizeObserver !== 'undefined') {
+      this.resizeObserver = markRaw(
+        new ResizeObserver(() => {
+          this.renderer?.resize();
+        })
+      );
+      this.resizeObserver.observe(container);
+    }
+
+    // Single global keyboard handler with strict input/modal focus guard
+    this.onKeyDownHandler = (e: KeyboardEvent) => this._handleKeyDown(e);
+    window.addEventListener('keydown', this.onKeyDownHandler);
+
+    this.mounted = true;
+    this._reinitBackendFromBlueprint();
+    this.renderer.resize();
+    this.renderer.fitBlueprint(this.blueprint);
+    this.pushEditorState();
+    this.pushTelemetryNow();
+
+    this.lastRafTs = performance.now();
+    this.lastTelemetryPushTs = this.lastRafTs;
+    this.rafId = requestAnimationFrame((ts) => this._loop(ts));
+
+    // Diagnostic non-reactive handle
+    (window as unknown as { feLabController?: LabController }).feLabController = this;
+  }
+
+  unmountCanvas(): void {
+    this.mounted = false;
+    if (this.rafId) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = 0;
+    }
+    if (this.toastTimer) {
+      clearTimeout(this.toastTimer);
+      this.toastTimer = null;
+    }
+    if (this.resizeObserver) {
+      this.resizeObserver.disconnect();
+      this.resizeObserver = null;
+    }
+    if (this.onKeyDownHandler) {
+      window.removeEventListener('keydown', this.onKeyDownHandler);
+      this.onKeyDownHandler = null;
+    }
+    if (this.editor && typeof this.editor.destroy === 'function') {
+      this.editor.destroy();
+    }
+    this.editor = null;
+    this.renderer = null;
+    this.canvasEl = null;
+    this.hooks = null;
   }
 
   isMounted(): boolean {
-    return this.app !== null;
+    return this.mounted;
   }
 
   setModalBlocked(blocked: boolean): void {
-    this.app?.setModalBlocked(blocked);
+    this.modalBlocked = Boolean(blocked);
   }
 
-  getSummary(): EditorSummary {
-    if (!this.app) {
-      return {
-        scene: 'bridge',
-        blueprintName: '未命名结构',
-        nodeCount: 0,
-        memberCount: 0,
-        simPhase: 'editing',
-      };
+  // --- Global Keyboard Guard & Dispatch ---
+
+  private _isShortcutBlocked(e: KeyboardEvent): boolean {
+    if (this.modalBlocked) return true;
+    if (isEditableElement(document.activeElement) || isEditableElement(e.target)) {
+      return true;
     }
-    return this.app.getEditorSummary();
+    return false;
   }
 
-  /**
-   * Export current live structural blueprint into a schemaVersion: 1 save envelope.
-   */
+  private _handleKeyDown(e: KeyboardEvent): void {
+    if (this._isShortcutBlocked(e)) return;
+
+    const keyLower = e.key.toLowerCase();
+    const hasCtrl = e.ctrlKey || e.metaKey;
+
+    if (e.code === 'Space') {
+      e.preventDefault();
+      this.togglePlayPause();
+    } else if (hasCtrl && keyLower === 'z' && e.shiftKey) {
+      e.preventDefault();
+      this.redo();
+    } else if (hasCtrl && keyLower === 'z') {
+      e.preventDefault();
+      this.undo();
+    } else if (hasCtrl && keyLower === 'y') {
+      e.preventDefault();
+      this.redo();
+    } else if (hasCtrl && keyLower === 'c') {
+      if (this.selectedMemberIds.size > 0) {
+        e.preventDefault();
+        this.clipboardSubgraph = extractSelectionSubgraph(this.blueprint, this.selectedMemberIds);
+        this._showToast(`已复制 ${this.selectedMemberIds.size} 根构件到剪贴板，按 Ctrl+V 呼出虚影印章`);
+      }
+    } else if (hasCtrl && keyLower === 'v') {
+      if (this.clipboardSubgraph && this.editor) {
+        e.preventDefault();
+        this.editor.startGhostStamp(deepClone(this.clipboardSubgraph));
+        this.pushEditorState();
+        this._showToast('已呼出蓝图虚影：H/V 翻转 · Q/E 旋转 · Shift+左键连续盖章');
+      }
+    } else if (hasCtrl && keyLower === 'd') {
+      e.preventDefault();
+      this.triggerGhostDuplicate();
+    } else if (this.editor?.ghostStamp && keyLower === 'h') {
+      e.preventDefault();
+      this.editor.transformGhost('flipH');
+    } else if (this.editor?.ghostStamp && keyLower === 'v') {
+      e.preventDefault();
+      this.editor.transformGhost('flipV');
+    } else if (this.editor?.ghostStamp && keyLower === 'q') {
+      e.preventDefault();
+      this.editor.transformGhost(e.shiftKey ? 'rotFineCCW' : 'rotCCW');
+    } else if (this.editor?.ghostStamp && (keyLower === 'e' || keyLower === 'r')) {
+      e.preventDefault();
+      this.editor.transformGhost(e.shiftKey ? 'rotFineCW' : 'rotCW');
+    } else if (this.editor?.arcState && (e.key === '[' || e.key === '-')) {
+      e.preventDefault();
+      this.editor.adjustArcSegments(-1);
+    } else if (this.editor?.arcState && (e.key === ']' || e.key === '=' || e.key === '+')) {
+      e.preventDefault();
+      this.editor.adjustArcSegments(1);
+    } else if (keyLower === 'm' && !hasCtrl) {
+      e.preventDefault();
+      this.triggerAxisMirror();
+    } else if (keyLower === 's' && !hasCtrl) {
+      this.singleStep();
+    } else if (keyLower === 'r' && !hasCtrl) {
+      this.resetToBlueprint(true);
+    } else if (e.key === '1' && !hasCtrl) {
+      this.setTool('select');
+    } else if (e.key === '2' && !hasCtrl) {
+      this.setTool('node');
+    } else if (e.key === '3' && !hasCtrl) {
+      this.setTool('member');
+    } else if (e.key === '4' && !hasCtrl) {
+      this.setTool('support');
+    } else if (e.key === '5' && !hasCtrl) {
+      this.setTool('delete');
+    } else if (e.key === '6' && !hasCtrl) {
+      this.setTool('joint');
+    } else if (e.key === '7' && !hasCtrl) {
+      this.setTool('arc');
+    } else if (e.key === 'Delete' || e.key === 'Backspace') {
+      if (this.selectedMemberIds.size > 0 || this.selectedItem) {
+        e.preventDefault();
+        this.deleteSelected();
+      }
+    } else if (e.key === 'Escape') {
+      this.hooks?.onCloseModals?.();
+      if (this.editor?.cancelOverlayModes()) {
+        this.pushEditorState();
+      } else if (!this.editor?.breakChain()) {
+        this.setTool('select');
+      }
+    }
+  }
+
+  // --- Station, Blueprint & Template Actions ---
+
+  switchStation(stationId: string): void {
+    const station = EXPERIMENT_STATIONS.find((s: any) => s.id === stationId);
+    if (!station) return;
+    if (station.status === 'roadmap') {
+      this.hooks?.onOpenRoadmap?.(stationId);
+      return;
+    }
+    const nextScene: ExperimentType = stationId === 'press' ? 'press' : 'bridge';
+    if (nextScene === this.experimentType) return;
+
+    this.experimentType = nextScene;
+    this.baselineSnapshot = null;
+    this.showGhost = false;
+    this.history.clear();
+    this.deformScale = nextScene === 'press' ? 5 : 15;
+
+    const bp = getDefaultPreset(nextScene);
+    this._loadBlueprintInternal(bp, true);
+  }
+
+  loadPreset(presetId: string): void {
+    const bp = getPresetById(this.experimentType, presetId);
+    this.history.push(deepClone(this.blueprint));
+    this._loadBlueprintInternal(bp, false);
+  }
+
+  resetPreset(): void {
+    const pid = this.blueprint.presetId || (this.experimentType === 'press' ? 'press-dual-path' : 'bridge-pratt');
+    const bp = getPresetById(this.experimentType, pid);
+    this._loadBlueprintInternal(bp, true);
+    this._showToast('已恢复默认示例结构');
+  }
+
+  clearCanvas(): void {
+    this.history.push(deepClone(this.blueprint));
+    this._loadBlueprintInternal(createEmptyBlueprint(this.experimentType) as unknown as LabBlueprint, false);
+    this.setTool('member');
+    this._showToast('画布已清空，使用“添加节点/连接构件”开始搭建');
+  }
+
+  fitView(): void {
+    this.renderer?.fitBlueprint(this.blueprint);
+  }
+
+  private _loadBlueprintInternal(bp: LabBlueprint, resetHistory: boolean): void {
+    this.blueprint = deepClone(bp);
+    this.simPhase = 'editing';
+    this.simAccum = 0;
+    this.autoScaledThisRun = false;
+    this.selectedItem = null;
+    this.selectedMemberIds.clear();
+    this.hoveredItem = null;
+    this.editor?.cancelOverlayModes();
+    this.editor?.breakChain();
+    this.editorPreview = null;
+    if (resetHistory) this.history.clear();
+
+    if (this.blueprint.defaultDeformScale !== undefined) {
+      this.deformScale = Number(this.blueprint.defaultDeformScale);
+    }
+
+    this._reinitBackendFromBlueprint();
+    this.renderer?.fitBlueprint(this.blueprint);
+    this.pushEditorState();
+    this.pushTelemetryNow();
+  }
+
+  private _reinitBackendFromBlueprint(): void {
+    if (this.blueprint.experimentType === 'bridge' && this.blueprint.nodes.length >= 2) {
+      const deckNodeIds = new Set<string>();
+      for (const m of this.blueprint.members) {
+        if (m.isDeck) {
+          deckNodeIds.add(m.n1);
+          deckNodeIds.add(m.n2);
+        }
+      }
+      const spanNodes =
+        deckNodeIds.size >= 2
+          ? this.blueprint.nodes.filter((n) => deckNodeIds.has(n.id))
+          : this.blueprint.nodes;
+      const xs = spanNodes.map((n) => n.x);
+      this.blueprint.config.spanStart = Math.min(...xs);
+      this.blueprint.config.spanEnd = Math.max(...xs);
+      this.blueprint.config.loadX = Math.max(
+        this.blueprint.config.spanStart,
+        Math.min(
+          this.blueprint.config.spanEnd,
+          this.blueprint.config.loadX ?? this.blueprint.config.spanStart
+        )
+      );
+    }
+    this.backend.initialize(this.blueprint, this.blueprint.config);
+  }
+
+  // --- Save / Load & Clean Reset ---
+
   exportSaveEnvelope(name: string): SaveFileEnvelope {
-    if (!this.app) {
-      throw new Error('实验室控制器尚未挂载，无法导出蓝图。');
-    }
-    const blueprint = this.app.exportBlueprint();
-    return createSaveEnvelope(name, blueprint);
+    const bp = deepClone(this.blueprint);
+    bp.experimentType = this.experimentType;
+    return createSaveEnvelope(name, bp);
   }
 
-  /**
-   * Import a validated save envelope and execute a complete, spotless simulation reset.
-   */
   importSaveEnvelope(envelope: SaveFileEnvelope): void {
-    if (!this.app) {
-      throw new Error('实验室控制器尚未挂载，无法读取存档。');
+    const nextBp = deepClone(envelope.blueprint);
+    const nextScene: ExperimentType = nextBp.experimentType === 'press' ? 'press' : 'bridge';
+
+    this.simPhase = 'editing';
+    this.simAccum = 0;
+    this.autoScaledThisRun = false;
+    this.baselineSnapshot = null;
+    this.showGhost = false;
+
+    this.editor?.cancelOverlayModes();
+    this.editor?.breakChain();
+    this.editorPreview = null;
+    this.selectedItem = null;
+    this.selectedMemberIds.clear();
+    this.hoveredItem = null;
+    this.history.clear();
+
+    this.experimentType = nextScene;
+    this.deformScale =
+      nextBp.defaultDeformScale !== undefined
+        ? Number(nextBp.defaultDeformScale)
+        : nextScene === 'press'
+          ? 5
+          : 15;
+
+    nextBp.experimentType = nextScene;
+    if (!nextBp.config || typeof nextBp.config !== 'object') {
+      nextBp.config = {};
     }
-    this.app.importBlueprintCleanly(envelope.blueprint);
+    nextBp.config.manualStrokeMm = null;
+
+    this.blueprint = nextBp;
+    this._reinitBackendFromBlueprint();
+    this.renderer?.resize();
+    this.renderer?.fitBlueprint(this.blueprint);
+    this.pushEditorState();
+    this.pushTelemetryNow();
+    this._showToast(`已读取存档「${nextBp.name || '未命名结构'}」并彻底重置仿真状态`);
   }
 
-  /**
-   * Completely reset the simulation state (clock, velocities, failures, A/B baseline).
-   */
   resetSimulationCleanly(): void {
-    this.app?.resetSimulationCleanly();
+    this.baselineSnapshot = null;
+    this.showGhost = false;
+    this.resetToBlueprint(false);
+  }
+
+  // --- Undo / Redo ---
+
+  undo(): void {
+    if (this.simPhase !== 'editing') this.resetToBlueprint(false);
+    const prev = this.history.undo(this.blueprint);
+    if (!prev) return;
+    this.blueprint = prev;
+    this.experimentType = this.blueprint.experimentType === 'press' ? 'press' : 'bridge';
+    this.selectedItem = null;
+    this.selectedMemberIds.clear();
+    this._reinitBackendFromBlueprint();
+    this.pushEditorState();
+    this.pushTelemetryNow();
+  }
+
+  redo(): void {
+    if (this.simPhase !== 'editing') this.resetToBlueprint(false);
+    const next = this.history.redo(this.blueprint);
+    if (!next) return;
+    this.blueprint = next;
+    this.experimentType = this.blueprint.experimentType === 'press' ? 'press' : 'bridge';
+    this.selectedItem = null;
+    this.selectedMemberIds.clear();
+    this._reinitBackendFromBlueprint();
+    this.pushEditorState();
+    this.pushTelemetryNow();
+  }
+
+  // --- Editing Tools & Properties ---
+
+  setTool(tool: EditTool): void {
+    this.editor?.setTool(tool);
+    this.pushEditorState();
+  }
+
+  setSupportBrush(support: SupportType): void {
+    this.editor?.setSupportBrush(support);
+    this.pushEditorState();
+  }
+
+  setSnapEnabled(enabled: boolean): void {
+    this.editor?.setSnap(enabled);
+    this.pushEditorState();
+  }
+
+  setContinuousChain(enabled: boolean): void {
+    this.editor?.setContinuousChain(enabled);
+    this.pushEditorState();
+  }
+
+  triggerGhostDuplicate(): void {
+    const ids =
+      this.selectedMemberIds.size > 0
+        ? Array.from(this.selectedMemberIds)
+        : this.blueprint.members.map((m) => m.id);
+    if (ids.length === 0) {
+      this._showToast('请先选中或搭建构件后再使用虚影复制');
+      return;
+    }
+    const sub = extractSelectionSubgraph(this.blueprint, ids);
+    if (!sub || !this.editor) return;
+    this.clipboardSubgraph = deepClone(sub);
+    this.editor.startGhostStamp(sub);
+    this.pushEditorState();
+    this._showToast(`虚影印章已生成 (${ids.length} 根)：H/V 翻转 · Q/E 旋转 · 左键落盘 · Shift+左键连续盖章`);
+  }
+
+  triggerAxisMirror(): void {
+    const ids =
+      this.selectedMemberIds.size > 0
+        ? Array.from(this.selectedMemberIds)
+        : this.blueprint.members.map((m) => m.id);
+    if (ids.length === 0) {
+      this._showToast('请先选中或搭建半侧结构后再使用镜像复制');
+      return;
+    }
+    const sub = extractSelectionSubgraph(this.blueprint, ids);
+    if (!sub || !this.editor) return;
+    this.editor.startAxisMirror(sub);
+    this.pushEditorState();
+    this._showToast('移动鼠标选择青色对称轴（磁吸节点/中点），左键确认对称落盘');
+  }
+
+  applyMemberPropertyChange(patch: Record<string, unknown>, recordHistory = true): void {
+    const cleanPatch: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(patch)) {
+      if (v !== undefined) cleanPatch[k] = v;
+    }
+    if (this.selectedMemberIds.size > 0) {
+      if (this.simPhase !== 'editing') {
+        this.resetToBlueprint(false);
+        this._showToast('已自动重置回初始蓝图以应用构件修改');
+      }
+      if (recordHistory) {
+        this.history.push(deepClone(this.blueprint));
+      }
+      for (const m of this.blueprint.members) {
+        if (!this.selectedMemberIds.has(m.id)) continue;
+        const localPatch = { ...cleanPatch };
+        if (typeof localPatch.materialId === 'string') {
+          const nextMat = getMaterial(localPatch.materialId);
+          const prevMat = getMaterial(m.materialId);
+          if (nextMat.tensionOnly && !prevMat.tensionOnly && m.sizeMm > 60) {
+            localPatch.sizeMm = 36;
+          }
+        }
+        Object.assign(m, localPatch);
+      }
+      this._reinitBackendFromBlueprint();
+    } else {
+      if (typeof cleanPatch.materialId === 'string') {
+        const nextMat = getMaterial(cleanPatch.materialId);
+        const prevMat = getMaterial(this.newMemberDefaults.materialId);
+        if (nextMat.tensionOnly && !prevMat.tensionOnly && this.newMemberDefaults.sizeMm > 60) {
+          this.newMemberDefaults.sizeMm = 36;
+        } else if (!nextMat.tensionOnly && prevMat.tensionOnly && this.newMemberDefaults.sizeMm < 50) {
+          this.newMemberDefaults.sizeMm = 85;
+        }
+      }
+      Object.assign(this.newMemberDefaults, cleanPatch);
+    }
+    this.pushEditorState();
+    this.pushTelemetryNow();
+  }
+
+  scaleSelectedMemberSizes(factor: number): void {
+    const scaleOne = (orig: number) => {
+      const raw = orig * factor;
+      let next = Math.round(raw / 2) * 2;
+      if (next === orig) next = factor > 1 ? orig + 2 : orig - 2;
+      return Math.max(16, Math.min(200, next));
+    };
+
+    if (this.selectedMemberIds.size > 0) {
+      if (this.simPhase !== 'editing') {
+        this.resetToBlueprint(false);
+        this._showToast('已自动重置回初始蓝图以应用等比截面缩放');
+      }
+      this.history.push(deepClone(this.blueprint));
+      for (const m of this.blueprint.members) {
+        if (!this.selectedMemberIds.has(m.id)) continue;
+        m.sizeMm = scaleOne(m.sizeMm || 85);
+      }
+      this._reinitBackendFromBlueprint();
+    } else {
+      this.newMemberDefaults.sizeMm = scaleOne(this.newMemberDefaults.sizeMm || 85);
+    }
+    this.pushEditorState();
+    this.pushTelemetryNow();
+  }
+
+  selectSameMaterial(): void {
+    const targetMatId =
+      this.selectedMemberIds.size > 0
+        ? this.blueprint.members.find((m) => this.selectedMemberIds.has(m.id))?.materialId ||
+          this.newMemberDefaults.materialId
+        : this.newMemberDefaults.materialId;
+    const matched = this.blueprint.members.filter((m) => m.materialId === targetMatId);
+    if (matched.length === 0) {
+      this._showToast(`当前画布中没有「${getMaterial(targetMatId).shortName}」材质的构件`);
+      return;
+    }
+    this.selectedMemberIds = new Set(matched.map((m) => m.id));
+    this.selectedItem = { type: 'member', id: matched[0].id };
+    this.pushEditorState();
+    this.pushTelemetryNow();
+    this._showToast(`已选中全部 ${matched.length} 根「${getMaterial(targetMatId).shortName}」构件，可批量改截面/材质`);
+  }
+
+  toggleNodeJointType(nodeId: string): void {
+    if (this.simPhase !== 'editing') {
+      this.resetToBlueprint(false);
+    }
+    const node = this.blueprint.nodes.find((n) => n.id === nodeId);
+    if (!node) return;
+    this.history.push(deepClone(this.blueprint));
+    node.jointType = node.jointType === 'hinge' ? 'rigid' : 'hinge';
+    this._reinitBackendFromBlueprint();
+    this.pushEditorState();
+    this.pushTelemetryNow();
+    this._showToast(
+      node.jointType === 'hinge'
+        ? `节点 ${nodeId} 已改为铰接销轴 (释放弯矩 M=0)`
+        : `节点 ${nodeId} 已改为刚性焊接 (传递弯矩)`
+    );
+  }
+
+  highlightMemberById(memberId: string): void {
+    if (!memberId) return;
+    this.selectedMemberIds = new Set([memberId]);
+    this.selectedItem = { type: 'member', id: memberId };
+    this.pushEditorState();
+    this.pushTelemetryNow();
+  }
+
+  deleteSelected(): void {
+    if (this.simPhase !== 'editing') {
+      this.resetToBlueprint(false);
+    }
+    if (this.selectedMemberIds.size > 0) {
+      const count = this.selectedMemberIds.size;
+      this.history.push(deepClone(this.blueprint));
+      this.blueprint.members = this.blueprint.members.filter((m) => !this.selectedMemberIds.has(m.id));
+      this.selectedMemberIds.clear();
+      this.selectedItem = null;
+      this._reinitBackendFromBlueprint();
+      this.pushEditorState();
+      this.pushTelemetryNow();
+      this._showToast(`已删除 ${count} 根选中构件（Ctrl+Z 可撤销）`);
+    } else if (this.selectedItem?.type === 'node') {
+      const nid = this.selectedItem.id;
+      this.history.push(deepClone(this.blueprint));
+      this.blueprint.nodes = this.blueprint.nodes.filter((n) => n.id !== nid);
+      this.blueprint.members = this.blueprint.members.filter((m) => m.n1 !== nid && m.n2 !== nid);
+      this.selectedItem = null;
+      this._reinitBackendFromBlueprint();
+      this.pushEditorState();
+      this.pushTelemetryNow();
+      this._showToast(`已删除节点 ${nid} 及其相连构件`);
+    }
+  }
+
+  // --- Visualization & Simulation Config Actions ---
+
+  setViewMode(mode: ViewMode): void {
+    this.viewMode = mode;
+    this.pushEditorState();
+    this.pushTelemetryNow();
+  }
+
+  setSolverMode(mode: SolverMode): void {
+    this.history.push(deepClone(this.blueprint));
+    this.blueprint.config.solverMode = mode;
+    this.backend.updateRuntimeConfig({ solverMode: mode });
+    this.pushEditorState();
+    this.pushTelemetryNow();
+    this._showToast(
+      mode === 'dynamic'
+        ? '已切换：全图瞬态动力模式（隐式二阶积分 + 自适应子步）'
+        : '已切换：静力平衡模式（方向性切线阻尼，平滑收敛无过冲）'
+    );
+  }
+
+  setFailureMode(mode: FailureMode): void {
+    this.history.push(deepClone(this.blueprint));
+    this.blueprint.config.failureMode = mode;
+    this.backend.updateRuntimeConfig({ failureMode: mode });
+    this.pushEditorState();
+    this.pushTelemetryNow();
+    const labels: Record<FailureMode, string> = {
+      elastic: '无破坏(纯弹性)：永不断裂，超 100% 时紫红高亮预警',
+      plastic: '仅屈服不断：塑性屈服/屈曲软化并重分配载荷，但不断裂解体',
+      fracture: '完整断裂：屈服 → 屈曲 → 断裂分离并瞬间卸载',
+    };
+    this._showToast(`已切换破坏模式：${labels[mode]}`);
+  }
+
+  setDeformScale(scale: number): void {
+    this.deformScale = scale;
+    this.autoScaledThisRun = false;
+    this.pushEditorState();
+  }
+
+  setAutoTrueScaleOnFracture(val: boolean): void {
+    this.autoTrueScaleOnFracture = val;
+    this.pushEditorState();
+  }
+
+  setShowReactions(val: boolean): void {
+    this.showReactions = val;
+    this.pushEditorState();
+  }
+
+  setShowUndeformed(val: boolean): void {
+    this.showUndeformed = val;
+    this.pushEditorState();
+  }
+
+  setShowGhost(val: boolean): void {
+    this.showGhost = val;
+    this.pushEditorState();
+  }
+
+  setShowIds(val: boolean): void {
+    this.showIds = val;
+    this.pushEditorState();
+  }
+
+  setShowWarningGlow(val: boolean): void {
+    this.showWarningGlow = val;
+    this.pushEditorState();
+    this._showToast(val ? '已开启预警闪光光晕' : '已关闭预警闪光光晕');
+  }
+
+  // --- Experiment Loading Controls ---
+
+  recordBlueprintUndoCheckpoint(): void {
+    this.history.push(deepClone(this.blueprint));
+    this.pushEditorState();
+  }
+
+  setBridgeForce(valKn: number): void {
+    this.blueprint.config.loadForceKn = valKn;
+    this.backend.updateRuntimeConfig({ loadForceKn: valKn });
+    this.pushEditorState();
+    this.pushTelemetryNow();
+  }
+
+  setBridgeLoadX(x: number): void {
+    this.blueprint.config.loadX = x;
+    this.blueprint.config.movingLoad = false;
+    this.backend.updateRuntimeConfig({ loadX: x, movingLoad: false });
+    if (this.simPhase === 'paused') {
+      for (let i = 0; i < 6; i++) this.backend.step(FIXED_DT);
+    }
+    this.pushEditorState();
+    this.pushTelemetryNow();
+  }
+
+  setBridgeLoadFraction(frac: number): void {
+    const start = this.blueprint.config.spanStart ?? 0;
+    const end = this.blueprint.config.spanEnd ?? 12;
+    const x = Math.round((start + (end - start) * frac) * 20) / 20;
+    this.history.push(deepClone(this.blueprint));
+    this.blueprint.config.loadX = x;
+    this.blueprint.config.movingLoad = false;
+    this.backend.updateRuntimeConfig({ loadX: x, movingLoad: false });
+    this.pushEditorState();
+    this.pushTelemetryNow();
+    this._showToast(`载荷已定位至 ${(frac * 100).toFixed(0)}% 跨 (x = ${x.toFixed(2)} m)`);
+  }
+
+  setMovingLoad(enabled: boolean): void {
+    this.history.push(deepClone(this.blueprint));
+    this.blueprint.config.movingLoad = enabled;
+    this.backend.updateRuntimeConfig({ movingLoad: enabled });
+    this.pushEditorState();
+  }
+
+  setMovingSpeed(speed: number): void {
+    this.blueprint.config.movingSpeed = speed;
+    this.backend.updateRuntimeConfig({ movingSpeed: speed });
+    this.pushEditorState();
+  }
+
+  setIncludeSelfWeight(enabled: boolean): void {
+    this.history.push(deepClone(this.blueprint));
+    this.blueprint.config.includeSelfWeight = enabled;
+    this.backend.updateRuntimeConfig({ includeSelfWeight: enabled });
+    if (this.simPhase === 'editing') {
+      this._reinitBackendFromBlueprint();
+    }
+    this.pushEditorState();
+    this.pushTelemetryNow();
+  }
+
+  setPressSpeed(valMmS: number): void {
+    this.blueprint.config.pressSpeedMmS = valMmS;
+    this.backend.updateRuntimeConfig({ pressSpeedMmS: valMmS });
+    this.pushEditorState();
+  }
+
+  setPressMaxStroke(valMm: number): void {
+    this.blueprint.config.maxStrokeMm = valMm;
+    this.backend.updateRuntimeConfig({ maxStrokeMm: valMm });
+    this.pushEditorState();
+    this.pushTelemetryNow();
+  }
+
+  setPressManualStroke(valMm: number): void {
+    this.blueprint.config.manualStrokeMm = valMm;
+    this.backend.updateRuntimeConfig({ manualStrokeMm: valMm });
+    if (this.simPhase === 'editing') this.simPhase = 'paused';
+    for (let i = 0; i < 4; i++) this.backend.step(FIXED_DT);
+    this.pushEditorState();
+    this.pushTelemetryNow();
+  }
+
+  nudgePressStroke(): void {
+    const st = this.backend.getFrameState();
+    const curMm = st.pressState ? st.pressState.stroke * 1000 : 0;
+    const maxMm = this.blueprint.config.maxStrokeMm ?? 140;
+    const nextMm = Math.min(maxMm, Math.round((curMm + 1.0) * 2) / 2);
+    this.setPressManualStroke(nextMm);
+  }
+
+  resumePressAuto(): void {
+    this.blueprint.config.manualStrokeMm = null;
+    this.backend.updateRuntimeConfig({ manualStrokeMm: null });
+    this.pushEditorState();
+  }
+
+  // --- Transport & Snapshots ---
+
+  togglePlayPause(): void {
+    if (this.blueprint.nodes.length < 2 || this.blueprint.members.length < 1) {
+      this._showToast('请先至少搭建 2 个节点与 1 根构件再启动实验');
+      return;
+    }
+    if (this.simPhase === 'running') {
+      this.simPhase = 'paused';
+    } else {
+      if (this.simPhase === 'editing') {
+        this.editor?.breakChain();
+        this.editor?.cancelOverlayModes();
+        this.editorPreview = null;
+        this.simAccum = 0;
+      }
+      this.simPhase = 'running';
+    }
+    this.pushEditorState();
+    this.pushTelemetryNow();
+  }
+
+  singleStep(): void {
+    if (this.blueprint.nodes.length < 2 || this.blueprint.members.length < 1) return;
+    this.simPhase = 'paused';
+    this.backend.step(FIXED_DT);
+    this.pushEditorState();
+    this.pushTelemetryNow();
+  }
+
+  resetToBlueprint(autoSaveSnapshot: boolean): void {
+    const st = this.backend.getFrameState();
+    if (autoSaveSnapshot && st && st.stepCount >= 8 && !this.baselineSnapshot) {
+      const snap = captureRunSnapshot(st);
+      if (snap) {
+        this.baselineSnapshot = markRaw(snap);
+        this._showToast('已自动保存上次运行为基线 A，并重置至初始蓝图');
+      }
+    } else if (autoSaveSnapshot) {
+      this._showToast('已无损重置回启动前初始蓝图');
+    }
+
+    this.simPhase = 'editing';
+    this.simAccum = 0;
+    this.autoScaledThisRun = false;
+    this.blueprint.config.manualStrokeMm = null;
+    this._reinitBackendFromBlueprint();
+    this.pushEditorState();
+    this.pushTelemetryNow();
+  }
+
+  setTimeScale(scale: number): void {
+    this.timeScale = scale;
+    this.pushEditorState();
+  }
+
+  saveSnapshotA(): void {
+    const st = this.backend.getFrameState();
+    if (!st || st.stepCount === 0) {
+      this._showToast('请先启动或单步运行实验，再保存对照快照 A');
+      return;
+    }
+    const snap = captureRunSnapshot(st);
+    if (!snap) return;
+    this.baselineSnapshot = markRaw(snap);
+    this.pushTelemetryNow();
+    this._showToast(`已保存基线快照 A（${this.baselineSnapshot.label}）`);
+  }
+
+  clearSnapshotA(): void {
+    this.baselineSnapshot = null;
+    this.showGhost = false;
+    this.pushEditorState();
+    this.pushTelemetryNow();
+    this._showToast('已清除运行对照基线');
+  }
+
+  // --- Disclosure & Roadmap Metadata ---
+
+  getDisclosureData(): any {
+    return this.backend.getDisclosure();
+  }
+
+  getRoadmapInfo(stationId: string): { station: any; dropHammerDisclosure: any } | null {
+    const station = EXPERIMENT_STATIONS.find((s: any) => s.id === stationId);
+    if (!station) return null;
+    const stub = new IndustrialDropHammerBackendStub();
+    return {
+      station,
+      dropHammerDisclosure: stub.getDisclosure(),
+    };
+  }
+
+  // --- Internal UI & Throttled Telemetry Packing ---
+
+  private _showToast(msg: string): void {
+    this.hooks?.onToast(msg);
+    if (this.toastTimer) clearTimeout(this.toastTimer);
+    this.toastTimer = setTimeout(() => {
+      this.hooks?.onToast('');
+    }, 2600);
+  }
+
+  private _computeContextualTip(): string {
+    if (this.editor?.ghostStamp) {
+      return '虚影印章：H 水平翻转 · V 垂直翻转 · Q/E 旋转 90°（Shift+Q/E 15°）· 左键落盘自动焊点 · Shift+左键连续盖章 · Esc/右键取消';
+    }
+    if (this.editor?.axisMirror) {
+      return '轴对称镜像：移动鼠标定位青色对称轴（自动磁吸节点/网格/跨中）· 左键落盘自动焊合轴上节点 · Esc/右键取消';
+    }
+    const tool: EditTool = this.editor?.tool || 'select';
+    const tips: Record<EditTool, string> = {
+      select:
+        '选择/拖动：直接拖动节点可联动连杆 · 框选多选（Shift 增选 / Alt 减选）· Ctrl+D 虚影复制 · M 轴镜像 · Delete 删除',
+      node: '添加节点：点击空白处放节点 · 直接点击已有杆件可自动一分为二插入节点 · 悬停靠近旧节点自动磁吸',
+      member: '连接构件：支持直接点空白起杆并连续连杆（点一下连一段）· 短按右键或 Esc 断开当前链条',
+      arc: '两点生弧：先点起点 A → 再点终点 B → 移动鼠标拉拱高/悬索垂度 → 单击落盘（[ / ] 增减分段数）',
+      support: '布置支座：先在左栏选支座类型（固定铰/滑动/全固定/清除），再点击画布节点一键赋予',
+      joint: '刚/铰节点：点击节点在「刚性焊接(传弯矩)」与「铰接销轴(空心圆·M=0)」间一键切换，可配合弯矩视图观察尖峰归零',
+      delete: '删除工具：点击任意构件或节点直接删除（支持 Ctrl+Z 随时撤销）',
+    };
+    return tips[tool] || '';
+  }
+
+  pushEditorState(): void {
+    if (!this.hooks) return;
+
+    const selectedMembers = this.blueprint.members.filter((m) => this.selectedMemberIds.has(m.id));
+    const selCount = selectedMembers.length;
+
+    let propMaterialId = this.newMemberDefaults.materialId;
+    let propSizeMm = this.newMemberDefaults.sizeMm;
+    let propSizeMixed = false;
+    let propSizeRangeText = `${propSizeMm} mm`;
+    let propIsDeck = this.newMemberDefaults.isDeck;
+    let propIsCable = Boolean(getMaterial(propMaterialId).tensionOnly);
+    let propHasAnyCable = propIsCable;
+    let propSlackPct = this.newMemberDefaults.slackPct;
+    let propPrestressPct = this.newMemberDefaults.prestressPct;
+
+    if (selCount > 0) {
+      const matSet = new Set(selectedMembers.map((m) => m.materialId));
+      propMaterialId = matSet.size === 1 ? selectedMembers[0].materialId : 'mixed';
+
+      const sizes = selectedMembers.map((m) => m.sizeMm);
+      const minSize = Math.min(...sizes);
+      const maxSize = Math.max(...sizes);
+      propSizeMixed = minSize !== maxSize;
+      propSizeMm = Math.round(sizes.reduce((a, b) => a + b, 0) / sizes.length);
+      propSizeRangeText = propSizeMixed ? `混合 (${minSize}~${maxSize} mm)` : `${minSize} mm`;
+
+      propIsDeck = selectedMembers.every((m) => m.isDeck);
+      const cableMembers = selectedMembers.filter((m) => getMaterial(m.materialId).tensionOnly);
+      propHasAnyCable = cableMembers.length > 0;
+      propIsCable = cableMembers.length === selCount;
+
+      if (cableMembers.length > 0) {
+        propSlackPct = cableMembers[0].slackPct || 0;
+        propPrestressPct = cableMembers[0].prestressPct || 0;
+      } else {
+        propSlackPct = 0;
+        propPrestressPct = 0;
+      }
+    }
+
+    const refMat = getMaterial(propMaterialId === 'mixed' ? selectedMembers[0]?.materialId || 'steel' : propMaterialId);
+    const sec = computeSectionProps(propSizeMm, propHasAnyCable && propIsCable, propIsDeck && !propIsCable);
+    const propSectionSummary = propSizeMixed
+      ? `多选混合截面 · 用两侧 -10% / +10% 可等比调粗细不破坏层级`
+      : propIsCable
+        ? `圆形索 A = ${(sec.area * 1e4).toFixed(2)} cm² · 抗弯 I = 0 (柔性单拉)`
+        : propIsDeck
+          ? `工字梁 H=${(sec.height! * 1000).toFixed(0)}mm · A=${(sec.area * 1e4).toFixed(1)}cm² · I=${(sec.inertia * 1e8).toFixed(0)}cm⁴`
+          : `方钢 A = ${(sec.area * 1e4).toFixed(1)} cm² · I = ${(sec.inertia * 1e8).toFixed(0)} cm⁴`;
+
+    let propPrestressKnText = '0% (0 kN)';
+    if (propHasAnyCable) {
+      const cableRef =
+        selCount > 0
+          ? selectedMembers.find((m) => getMaterial(m.materialId).tensionOnly) || selectedMembers[0]
+          : null;
+      const cMat = getMaterial(cableRef ? cableRef.materialId : propMaterialId);
+      const cSize = cableRef ? cableRef.sizeMm : propSizeMm;
+      const cArea = computeSectionProps(cSize, true, false).area;
+      const tKn = ((propPrestressPct / 100) * cMat.yieldTension * cArea) / 1000;
+      propPrestressKnText = `${propPrestressPct}% (${tKn.toFixed(0)} kN)`;
+    }
+
+    const cfg = this.blueprint.config || {};
+    const payload: EditorStateSyncPayload = {
+      scene: this.experimentType,
+      presetId: this.blueprint.presetId || '',
+      blueprintName: this.blueprint.name || '未命名结构',
+      nodeCount: this.blueprint.nodes.length,
+      memberCount: this.blueprint.members.length,
+      simPhase: this.simPhase,
+
+      viewMode: this.viewMode,
+      solverMode: (cfg.solverMode as SolverMode) || 'static',
+      failureMode: (cfg.failureMode as FailureMode) || 'elastic',
+      deformScale: this.deformScale,
+      timeScale: this.timeScale,
+      autoTrueScaleOnFracture: this.autoTrueScaleOnFracture,
+      showReactions: this.showReactions,
+      showUndeformed: this.showUndeformed,
+      showGhost: this.showGhost,
+      showIds: this.showIds,
+      showWarningGlow: this.showWarningGlow,
+
+      activeTool: (this.editor?.tool as EditTool) || 'select',
+      supportBrush: (this.editor?.supportBrush as SupportType) || 'pin',
+      snapEnabled: this.editor ? Boolean(this.editor.snapEnabled) : true,
+      continuousChain: this.editor ? Boolean(this.editor.continuousChain) : true,
+      canUndo: this.history.canUndo(),
+      canRedo: this.history.canRedo(),
+      undoCount: this.history.undoCount,
+      redoCount: this.history.redoCount,
+      contextualTip: this._computeContextualTip(),
+
+      selectedMemberCount: selCount,
+      propMaterialId,
+      propSizeMm,
+      propSizeMixed,
+      propSizeRangeText,
+      propIsDeck,
+      propIsCable,
+      propHasAnyCable,
+      propSlackPct,
+      propPrestressPct,
+      propPrestressKnText,
+      propSectionSummary,
+
+      loadForceKn: cfg.loadForceKn !== undefined ? Number(cfg.loadForceKn) : 480,
+      loadX: cfg.loadX !== undefined ? Number(cfg.loadX) : 3.0,
+      spanStart: cfg.spanStart !== undefined ? Number(cfg.spanStart) : 0,
+      spanEnd: cfg.spanEnd !== undefined ? Number(cfg.spanEnd) : 12,
+      movingLoad: Boolean(cfg.movingLoad),
+      movingSpeed: cfg.movingSpeed !== undefined ? Number(cfg.movingSpeed) : 2.0,
+      includeSelfWeight: cfg.includeSelfWeight !== false,
+
+      pressSpeedMmS: cfg.pressSpeedMmS !== undefined ? Number(cfg.pressSpeedMmS) : 10,
+      maxStrokeMm: cfg.maxStrokeMm !== undefined ? Number(cfg.maxStrokeMm) : 140,
+      manualStrokeMm: cfg.manualStrokeMm !== undefined ? (cfg.manualStrokeMm as number | null) : null,
+    };
+
+    this.hooks.onEditorSync(payload);
+  }
+
+  pushTelemetryNow(): void {
+    if (!this.hooks) return;
+    const st = this.backend.getFrameState();
+    if (!st) return;
+
+    let maxAbsAxial = 25e3;
+    for (const m of st.members) {
+      if (m.status !== 'fractured' && m.status !== 'slack') {
+        maxAbsAxial = Math.max(maxAbsAxial, Math.abs(m.axialForce));
+      }
+    }
+
+    const target = this.hoveredItem || this.selectedItem;
+    let inspectorModeTag = '全局概览';
+    let inspectorMember: InspectorMemberTelemetry | null = null;
+    let inspectorNode: InspectorNodeTelemetry | null = null;
+
+    if (target) {
+      inspectorModeTag = this.hoveredItem ? `悬停 ${target.id}` : `已选 ${target.id}`;
+      if (target.type === 'member') {
+        const m = st.members.find((x: any) => x.id === target.id);
+        if (m) {
+          const mat = getMaterial(m.materialId);
+          const sec = computeSectionProps(m.sizeMm, m.tensionOnly, m.isDeck);
+          let stBadge = STATUS_LABELS[m.status] || STATUS_LABELS.intact;
+          if (m.status === 'intact' && m.hasYielded) {
+            stBadge = { text: '曾屈服 · 已卸载', cls: 'badge-info' };
+          } else if (m.status === 'intact' && m.utilization > 1.0) {
+            stBadge = { text: '弹性超限 (>100%)', cls: 'badge-critical' };
+          }
+          const axialSignLabel =
+            m.status === 'slack'
+              ? '松弛无力 (Slack)'
+              : Math.abs(m.axialForce) < 500
+                ? '近零受力'
+                : m.axialForce > 0
+                  ? '受拉 (Tension)'
+                  : '受压 (Compression)';
+
+          inspectorMember = {
+            id: m.id,
+            n1: m.n1,
+            n2: m.n2,
+            materialId: m.materialId,
+            materialShortName: mat.shortName,
+            sizeMm: m.sizeMm,
+            isDeck: Boolean(m.isDeck),
+            tensionOnly: Boolean(m.tensionOnly),
+            areaCm2: sec.area * 1e4,
+            status: m.status,
+            statusText: stBadge.text,
+            statusBadgeClass: stBadge.cls,
+            displayColor: getMemberDisplayColor(m, this.viewMode, maxAbsAxial),
+            axialForceKn: m.axialForce / 1000,
+            axialSignLabel,
+            axialStressMpa: m.axialStress / 1e6,
+            moment1Knm: (m.moment1 || 0) / 1000,
+            moment2Knm: (m.moment2 || 0) / 1000,
+            midMomentKnm: (m.midMoment || 0) / 1000,
+            maxMomentKnm: (m.maxMoment || 0) / 1000,
+            bendingContributionPct: m.bendingContributionPct || 0,
+            bendingUtilPct: (m.bendingUtilization || 0) * 100,
+            combinedStressMpa: m.combinedStress / 1e6,
+            bucklingLoadKn: m.bucklingLoad / 1000,
+            utilizationPct: m.utilization * 100,
+            lengthM: m.length,
+            lengthRestM: m.lengthRest ?? m.length0,
+            slackPct: m.slackPct || 0,
+            prestressPct: m.prestressPct || 0,
+            catenarySagMm: (m.catenarySag || 0) * 1000,
+            ernstRatioPct: (m.ernstRatio || 0) * 100,
+            catenaryActive: Boolean(m.catenaryActive),
+          };
+        }
+      } else if (target.type === 'node') {
+        const n = st.nodes.find((x: any) => x.id === target.id);
+        if (n) {
+          let nodePeakM = 0;
+          let nodeMaxBendPct = 0;
+          for (const m of st.members) {
+            if (m.n1 === n.id) {
+              nodePeakM = Math.max(nodePeakM, Math.abs(m.moment1 || 0));
+              nodeMaxBendPct = Math.max(nodeMaxBendPct, m.bendingContributionPct || 0);
+            } else if (m.n2 === n.id) {
+              nodePeakM = Math.max(nodePeakM, Math.abs(m.moment2 || 0));
+              nodeMaxBendPct = Math.max(nodeMaxBendPct, m.bendingContributionPct || 0);
+            }
+          }
+          inspectorNode = {
+            id: n.id,
+            support: n.support,
+            supportLabel: SUPPORT_LABELS[n.support] || n.support,
+            jointType: n.jointType === 'hinge' ? 'hinge' : 'rigid',
+            nodePeakMomentKnm: nodePeakM / 1000,
+            nodeMaxBendPct,
+            x0: n.x0,
+            y0: n.y0,
+            uxMm: n.ux * 1000,
+            uyMm: n.uy * 1000,
+            rzMrad: n.rz * 1000,
+            reactionFxKn: n.reactionFx / 1000,
+            reactionFyKn: n.reactionFy / 1000,
+            reactionMzKnm: n.reactionMz / 1000,
+            contactFyKn: (n.contactFy || 0) / 1000,
+          };
+        }
+      }
+    }
+
+    const rawDiff = this.baselineSnapshot ? computeComparisonDiff(this.baselineSnapshot, st) : null;
+    const compareDiff: CompareDiffTelemetry | null =
+      rawDiff && rawDiff.current
+        ? {
+          baseline: {
+            label: rawDiff.baseline.label,
+            maxUtilization: rawDiff.baseline.maxUtilization,
+            maxUtilMemberId: rawDiff.baseline.maxUtilMemberId,
+            maxDeflectionYmm: rawDiff.baseline.maxDeflectionYmm,
+            maxDeflectionX: rawDiff.baseline.maxDeflectionX,
+            leftReactionKn: rawDiff.baseline.leftReactionKn,
+            rightReactionKn: rawDiff.baseline.rightReactionKn,
+            firstFailure: rawDiff.baseline.firstFailure
+              ? {
+                  memberId: rawDiff.baseline.firstFailure.memberId,
+                  time: rawDiff.baseline.firstFailure.time,
+                  strokeMm: rawDiff.baseline.firstFailure.strokeMm,
+                }
+              : null,
+          },
+          current: {
+            label: rawDiff.current.label,
+            maxUtilization: rawDiff.current.maxUtilization,
+            maxUtilMemberId: rawDiff.current.maxUtilMemberId,
+            maxDeflectionYmm: rawDiff.current.maxDeflectionYmm,
+            maxDeflectionX: rawDiff.current.maxDeflectionX,
+            leftReactionKn: rawDiff.current.leftReactionKn,
+            rightReactionKn: rawDiff.current.rightReactionKn,
+            firstFailure: rawDiff.current.firstFailure
+              ? {
+                  memberId: rawDiff.current.firstFailure.memberId,
+                  time: rawDiff.current.firstFailure.time,
+                  strokeMm: rawDiff.current.firstFailure.strokeMm,
+                }
+              : null,
+          },
+          deltas: {
+            maxUtilization: rawDiff.deltas.maxUtilization,
+            maxDeflectionYmm: rawDiff.current.maxDeflectionYmm - rawDiff.baseline.maxDeflectionYmm,
+            leftReactionKn: rawDiff.deltas.leftReactionKn,
+            rightReactionKn: rawDiff.deltas.rightReactionKn,
+          },
+          topShifts: rawDiff.topShifts.map((s: any) => ({
+            id: s.id,
+            prevUtil: s.prevUtil,
+            currUtil: s.currUtil,
+            deltaUtil: s.deltaUtil,
+          })),
+        }
+      : null;
+
+    const pressChart = st.pressState
+      ? {
+          strokeMm: st.pressState.stroke * 1000,
+          maxStrokeMm: st.pressState.maxStroke * 1000,
+          totalForceKn: st.pressState.totalForce / 1000,
+          history: st.pressState.history.map((p: any) => ({ stroke: p.stroke, force: p.force })),
+        }
+      : null;
+
+    const events: FailureEventTelemetry[] = (st.events || [])
+      .slice()
+      .reverse()
+      .map((e: any) => ({
+        id: e.id,
+        memberId: e.memberId,
+        severity: e.severity,
+        timeTag: e.strokeMm !== null ? `δ=${e.strokeMm}mm` : `t=${e.time.toFixed(2)}s`,
+        message: e.message,
+      }));
+
+    // Keep live bridge moving load X synced smoothly in UI when running moving-load mode
+    if (st.bridgeState && this.blueprint.config.movingLoad && this.simPhase === 'running') {
+      this.blueprint.config.loadX = st.bridgeState.loadX;
+      this.pushEditorState();
+    }
+
+    const payload: TelemetrySnapshotPayload = {
+      time: st.time,
+      stepCount: st.stepCount,
+      isStable: Boolean(st.isStable),
+      maxUtilization: st.summary.maxUtilization,
+      maxUtilMemberId: st.summary.maxUtilMemberId,
+      maxDeflectionY: st.summary.maxDeflectionY,
+      maxDeflectionX: st.summary.maxDeflectionX,
+      maxDeflectionNodeId: st.summary.maxDeflectionNodeId,
+      leftReactionFy: st.summary.leftReactionFy,
+      rightReactionFy: st.summary.rightReactionFy,
+      hasLargeSagCable: Boolean(st.summary.hasLargeSagCable),
+      maxAbsAxialKn: maxAbsAxial / 1000,
+      inspectorModeTag,
+      inspectorMember,
+      inspectorNode,
+      hasBaseline: this.baselineSnapshot !== null,
+      compareDiff,
+      pressChart,
+      events,
+    };
+
+    this.hooks.onTelemetrySync(payload);
+  }
+
+  // --- 60fps Non-Reactive Simulation & Render Loop ---
+
+  private _loop(ts: number): void {
+    if (!this.mounted) return;
+
+    const rawDt = Math.min(0.05, Math.max(0.001, (ts - this.lastRafTs) / 1000));
+    this.lastRafTs = ts;
+
+    if (this.simPhase === 'running') {
+      // Strict fixed-timestep accumulator (playback speed NEVER changes internal physical dt = 1/60s)
+      this.simAccum += rawDt * this.timeScale;
+      let stepsRun = 0;
+      let st = this.backend.getFrameState();
+      while (this.simAccum >= FIXED_DT && stepsRun < 4) {
+        st = this.backend.step(FIXED_DT);
+        this.simAccum -= FIXED_DT;
+        stepsRun++;
+      }
+      if (this.simAccum > FIXED_DT * 4) this.simAccum = 0;
+
+      if (
+        stepsRun > 0 &&
+        this.autoTrueScaleOnFracture &&
+        !this.autoScaledThisRun &&
+        this.deformScale > 1 &&
+        (st.summary.fracturedCount > 0 || st.summary.maxDeflection > 0.18)
+      ) {
+        this.deformScale = 1;
+        this.autoScaledThisRun = true;
+        this.pushEditorState();
+        this._showToast('检测到断裂或真实大变形，已自动切回 1× 真实几何比例');
+      }
+
+      // Throttled telemetry push (~18 Hz = every 55ms)
+      if (stepsRun > 0 && ts - this.lastTelemetryPushTs >= TELEMETRY_INTERVAL_MS) {
+        this.lastTelemetryPushTs = ts;
+        this.pushTelemetryNow();
+      }
+    }
+
+    if (this.renderer) {
+      this.renderer.render({
+        frameState: this.backend.getFrameState(),
+        blueprint: this.blueprint,
+        viewMode: this.viewMode,
+        deformScale: this.deformScale,
+        showReactions: this.showReactions,
+        showUndeformed: this.showUndeformed,
+        showIds: this.showIds,
+        showGhost: this.showGhost,
+        showWarningGlow: this.showWarningGlow,
+        baselineSnapshot: this.baselineSnapshot,
+        hoveredItem: this.hoveredItem,
+        selectedItem: this.selectedItem,
+        selectedMemberIds: this.selectedMemberIds,
+        editorPreview: this.editorPreview,
+        isRunning: this.simPhase === 'running',
+      });
+    }
+
+    if (this.mounted) {
+      this.rafId = requestAnimationFrame((nextTs) => this._loop(nextTs));
+    }
   }
 }
 
 export const labController = markRaw(new LabController());
+
+// Guarantee zero duplicate rAF loops or listeners during Vite HMR
+if (import.meta.hot) {
+  import.meta.hot.dispose(() => {
+    labController.unmountCanvas();
+  });
+}

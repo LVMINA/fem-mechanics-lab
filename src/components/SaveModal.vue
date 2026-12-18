@@ -12,8 +12,16 @@ const saveNameInput = ref('');
 const confirmDeleteFilename = ref<string | null>(null);
 const fileInputRef = ref<HTMLInputElement | null>(null);
 
-const isLocalMode = computed(() => saveStore.storageMode === 'local-api');
-const isFallbackMode = computed(() => saveStore.storageMode === 'browser-fallback');
+const isLocalApi = computed(() => saveStore.storageMode === 'local-api');
+const isOfflineLocal = computed(() => saveStore.storageMode === 'offline-local');
+const isBrowserOnly = computed(() => saveStore.storageMode === 'browser-fallback');
+const hasSlotList = computed(() => isLocalApi.value || isOfflineLocal.value);
+
+const primarySaveButtonLabel = computed(() => {
+  if (isLocalApi.value) return '💾 保存到 save/';
+  if (isOfflineLocal.value) return '💾 暂存至本地槽位';
+  return '⬇ 导出 JSON 存档';
+});
 
 const sceneLabel = (scene: string): string => {
   if (scene === 'press') return '压机试验';
@@ -42,11 +50,7 @@ function handleEsc(e: KeyboardEvent): void {
 async function handleSave(): Promise<void> {
   const trimmed = saveNameInput.value.trim() || editorStore.blueprintName || '未命名结构';
   const envelope = labController.exportSaveEnvelope(trimmed);
-  if (isLocalMode.value) {
-    await saveStore.saveToLocalDir(trimmed, envelope);
-  } else {
-    saveStore.exportToBrowserJson(trimmed, envelope);
-  }
+  await saveStore.saveBlueprint(trimmed, envelope);
 }
 
 function handleBrowserExport(): void {
@@ -58,12 +62,12 @@ function handleBrowserExport(): void {
 async function handleOverwrite(item: SaveMetadata): Promise<void> {
   confirmDeleteFilename.value = null;
   const envelope = labController.exportSaveEnvelope(item.name);
-  await saveStore.saveToLocalDir(item.filename, envelope);
+  await saveStore.saveBlueprint(item.filename, envelope);
 }
 
 async function handleLoad(item: SaveMetadata): Promise<void> {
   confirmDeleteFilename.value = null;
-  const envelope = await saveStore.loadFromLocalDir(item.filename);
+  const envelope = await saveStore.loadBlueprint(item.filename);
   if (!envelope) return;
   labController.importSaveEnvelope(envelope);
   closeModal();
@@ -75,7 +79,7 @@ async function handleDelete(filename: string): Promise<void> {
     return;
   }
   confirmDeleteFilename.value = null;
-  await saveStore.deleteFromLocalDir(filename);
+  await saveStore.deleteBlueprint(filename);
 }
 
 function triggerFileImport(): void {
@@ -94,18 +98,14 @@ async function handleFileSelected(e: Event): Promise<void> {
 }
 
 onMounted(async () => {
-  labController.setModalBlocked(true);
   window.addEventListener('keydown', handleEsc, true);
   saveStore.clearMessages();
-  const summary = labController.getSummary();
-  editorStore.syncFromBridge(summary);
-  saveNameInput.value = summary.blueprintName || '未命名结构';
+  saveNameInput.value = editorStore.blueprintName || '未命名结构';
   await saveStore.probeAndRefresh();
 });
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', handleEsc, true);
-  labController.setModalBlocked(false);
 });
 </script>
 
@@ -116,10 +116,25 @@ onBeforeUnmount(() => {
         <div class="save-modal-title-row">
           <h2>结构蓝图存档 / 读档</h2>
           <span v-if="saveStore.storageMode === 'checking'" class="badge badge-info">检测存储模式…</span>
-          <span v-else-if="isLocalMode" class="badge badge-ok" title="通过 Vite 本地中间件直接读写与 index.html 同级的 save/ 目录">
+          <span
+            v-else-if="isLocalApi"
+            class="badge badge-ok"
+            title="通过 Vite 本地中间件直接读写与 index.html 同级的 save/ 目录"
+          >
             本地 save/ 目录
           </span>
-          <span v-else class="badge badge-warn" title="未检测到本地 /api/saves 服务，已自动切换为浏览器 JSON 文件导入/导出">
+          <span
+            v-else-if="isOfflineLocal"
+            class="badge badge-warn"
+            title="离线单文件/静态模式：支持浏览器本地暂存槽 (localStorage) 与 JSON 导出导入"
+          >
+            离线暂存 + JSON 模式
+          </span>
+          <span
+            v-else
+            class="badge badge-warn"
+            title="未检测到本地服务且浏览器禁用本地存储，已切换为纯 JSON 文件导入/导出"
+          >
             浏览器导入导出模式
           </span>
         </div>
@@ -151,24 +166,24 @@ onBeforeUnmount(() => {
               :disabled="saveStore.busy || saveStore.storageMode === 'checking'"
               @click="handleSave"
             >
-              {{ isLocalMode ? '💾 保存到 save/' : '⬇ 导出 JSON 存档' }}
+              {{ primarySaveButtonLabel }}
             </button>
           </div>
 
           <div class="save-quick-actions">
             <button class="btn btn-ghost" :disabled="saveStore.busy" @click="handleBrowserExport">
-              ⬇ 下载 .json 副本
+              ⬇ 导出 .json 文件
             </button>
             <button class="btn btn-ghost" :disabled="saveStore.busy" @click="triggerFileImport">
-              📂 从本地导入 .json
+              📂 导入 .json 文件
             </button>
             <button
-              v-if="isLocalMode"
+              v-if="hasSlotList"
               class="btn btn-ghost"
               :disabled="saveStore.loading || saveStore.busy"
               @click="saveStore.probeAndRefresh()"
             >
-              ↻ 刷新目录
+              ↻ 刷新列表
             </button>
             <input
               ref="fileInputRef"
@@ -188,23 +203,33 @@ onBeforeUnmount(() => {
           {{ saveStore.statusMessage }}
         </div>
 
-        <!-- Static Fallback Notice -->
-        <div v-if="isFallbackMode" class="disc-banner save-fallback-note">
-          当前运行在纯静态环境（未检测到 <code>/api/saves</code> 本地中间件），已自动降级为
-          <strong>浏览器导入导出模式</strong>。你可以随时导出 <code>.json</code> 蓝图文件并在任意设备导入恢复；
-          本地开发运行 <code>npm run dev</code> 时将自动启用 <code>save/</code> 目录直接读写。
+        <!-- Offline / Static Mode Notice -->
+        <div v-if="isOfflineLocal" class="disc-banner save-fallback-note">
+          当前运行在<strong>离线单文件 / 纯静态环境</strong>：已启用浏览器 <code>localStorage</code> 本地暂存槽，
+          同时可随时点击「导出 .json 文件」永久归档或跨设备迁移；本地运行 <code>npm run dev</code> 时将自动直连项目
+          <code>save/</code> 目录。
+        </div>
+        <div v-else-if="isBrowserOnly" class="disc-banner save-fallback-note">
+          当前运行在受限离线/隐私环境（无本地服务且浏览器禁用本地存储），已自动切换为
+          <strong>纯浏览器 JSON 导入导出模式</strong>，可通过上方按钮无损导出和读取 <code>.json</code> 蓝图文件。
         </div>
 
-        <!-- Local save/ Directory File List -->
-        <section v-if="isLocalMode" class="save-card">
+        <!-- Save List (Local save/ directory OR Offline localStorage slots) -->
+        <section v-if="hasSlotList" class="save-card">
           <div class="save-card-head">
-            <strong>本地 <code>save/</code> 存档列表</strong>
+            <strong v-if="isLocalApi">本地 <code>save/</code> 存档列表</strong>
+            <strong v-else>离线本地暂存槽 (<code>localStorage</code>)</strong>
             <span class="mono save-meta-chip">共 {{ saveStore.saves.length }} 个存档</span>
           </div>
 
-          <div v-if="saveStore.loading" class="empty-hint">正在扫描 save/ 目录…</div>
+          <div v-if="saveStore.loading" class="empty-hint">正在扫描存档列表…</div>
           <div v-else-if="saveStore.saves.length === 0" class="empty-hint">
-            本地 <code>save/</code> 目录中暂无 <code>.json</code> 存档。在上方输入名称点击「保存到 save/」即可创建首个蓝图存档。
+            <template v-if="isLocalApi">
+              本地 <code>save/</code> 目录中暂无 <code>.json</code> 存档。在上方输入名称点击「保存到 save/」即可创建首个蓝图存档。
+            </template>
+            <template v-else>
+              离线暂存槽中暂无记录。在上方输入名称点击「暂存至本地槽位」即可随手保存，或点击「导入 .json 文件」读取已有蓝图。
+            </template>
           </div>
 
           <div v-else class="save-list">
