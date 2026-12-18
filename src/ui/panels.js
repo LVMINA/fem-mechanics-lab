@@ -92,10 +92,13 @@ export function renderInspectorHtml(frameState, target, viewMode) {
         <div class="kv"><span>名义轴向应力 σ_a</span><strong>${(m.axialStress / 1e6).toFixed(2)} MPa</strong></div>
         ${
           m.tensionOnly
-            ? `<div class="kv"><span>抗弯 / 抗压特性</span><strong>柔性单拉 (M=0, 受压即松弛)</strong></div>`
+            ? `<div class="kv"><span>抗弯 / 抗压特性</span><strong>柔性单拉 (M=0, 受压即松弛)</strong></div>
+               <div class="kv"><span>松弛余长 / 预拉力</span><strong>+${m.slackPct || 0}% / ${m.prestressPct || 0}% Ty</strong></div>`
             : `
               <div class="kv"><span>端弯矩 M₁ / M₂</span><strong>${(m.moment1 / 1000).toFixed(2)} / ${(m.moment2 / 1000).toFixed(2)} kN·m</strong></div>
+              <div class="kv"><span>构件最大弯矩 M_max</span><strong class="text-amber">${((m.maxMoment || 0) / 1000).toFixed(2)} kN·m</strong></div>
               ${Math.abs(m.midMoment || 0) > 100 ? `<div class="kv"><span>跨内荷载点弯矩 M(ξ)</span><strong class="text-amber">${(m.midMoment / 1000).toFixed(2)} kN·m</strong></div>` : ''}
+              <div class="kv"><span>弯矩应力占比</span><strong>${(m.bendingContributionPct || 0).toFixed(1)}% (|M|/My=${((m.bendingUtilization || 0) * 100).toFixed(1)}%)</strong></div>
               <div class="kv"><span>最大组合纤维应力</span><strong>${(m.combinedStress / 1e6).toFixed(2)} MPa</strong></div>
               <div class="kv"><span>欧拉临界屈曲载荷 Pcr</span><strong>${(m.bucklingLoad / 1000).toFixed(1)} kN</strong></div>
             `
@@ -109,12 +112,28 @@ export function renderInspectorHtml(frameState, target, viewMode) {
   if (target.type === 'node') {
     const n = frameState.nodes.find((x) => x.id === target.id);
     if (!n) return `<div class="empty-hint">节点不存在</div>`;
+    const isHinge = n.jointType === 'hinge';
+    // Compute peak connected member end moment & bending contribution at this node
+    let nodePeakM = 0;
+    let nodeMaxBendPct = 0;
+    for (const m of frameState.members) {
+      if (m.n1 === n.id) {
+        nodePeakM = Math.max(nodePeakM, Math.abs(m.moment1 || 0));
+        nodeMaxBendPct = Math.max(nodeMaxBendPct, m.bendingContributionPct || 0);
+      } else if (m.n2 === n.id) {
+        nodePeakM = Math.max(nodePeakM, Math.abs(m.moment2 || 0));
+        nodeMaxBendPct = Math.max(nodeMaxBendPct, m.bendingContributionPct || 0);
+      }
+    }
     return `
       <div class="probe-header">
         <div class="probe-title"><span>节点 ${n.id}</span></div>
         <span class="badge ${n.support !== 'none' ? 'badge-info' : 'badge-ok'}">${SUPPORT_LABELS[n.support] || n.support}</span>
       </div>
       <div class="probe-kv-list">
+        <div class="kv"><span>节点连接方式</span><strong>${isHinge ? '铰接销轴 (M=0 释放)' : '刚性焊接 (传递弯矩)'}</strong></div>
+        <div class="kv"><span>关联杆端最大弯矩</span><strong class="text-amber">${(nodePeakM / 1000).toFixed(2)} kN·m</strong></div>
+        <div class="kv"><span>相邻构件弯矩占比</span><strong>${nodeMaxBendPct.toFixed(1)}%</strong></div>
         <div class="kv"><span>初始坐标 (x₀, y₀)</span><strong>(${n.x0.toFixed(2)}, ${n.y0.toFixed(2)}) m</strong></div>
         <div class="kv"><span>水平位移 ux</span><strong>${(n.ux * 1000).toFixed(3)} mm</strong></div>
         <div class="kv"><span>竖向位移 uy</span><strong>${(n.uy * 1000).toFixed(3)} mm</strong></div>
@@ -133,6 +152,11 @@ export function renderInspectorHtml(frameState, target, viewMode) {
             ? `<div class="kv"><span>压头接触力 Fc</span><strong class="text-amber">${(n.contactFy / 1000).toFixed(2)} kN</strong></div>`
             : ''
         }
+      </div>
+      <div class="quick-pos-row" style="margin-top:8px;">
+        <button class="btn-chip" data-toggle-joint-node="${n.id}">
+          ${isHinge ? '切换为刚性焊接节点' : '切换为铰接销轴 (释放弯矩)'}
+        </button>
       </div>
     `;
   }

@@ -1,4 +1,4 @@
-import { getMemberDisplayColor } from './colormaps.js';
+import { getMemberDisplayColor, getMomentColorAlpha } from './colormaps.js';
 
 /**
  * High-DPI 2D Engineering CAE Canvas Renderer.
@@ -164,6 +164,11 @@ export class FemCanvasRenderer {
       } else {
         this._drawRigidMember(ctx, m, n1, n2, color, deformScale, isHovered, isSelected, showIds, showWarningGlow);
       }
+    }
+
+    // Bending Moment Diagram (BMD) translucent filled envelopes + Top 3 Peak Badges in 'moment' view!
+    if (viewMode === 'moment' && members.length > 0) {
+      this._drawBendingMomentEnvelopes(ctx, members, nodeMap, deformScale);
     }
 
     // Supports & Nodes
@@ -638,23 +643,215 @@ export class FemCanvasRenderer {
     ctx.stroke();
   }
 
+  /**
+   * Bending Moment Diagram (BMD) filled envelopes drawn on the TENSION side of every bending member:
+   * - Filters <5% My micro-noise
+   * - Skips zero-bending cables and pure pin-pin truss bars (with no interior load)
+   * - Annotates Top 3 peak bending moment values (kN*m) with clean lightweight callout badges
+   */
+  _drawBendingMomentEnvelopes(ctx, members, nodeMap, deformScale) {
+    let globalMaxM = 0;
+    for (const m of members) {
+      if (m.status === 'fractured' || m.tensionOnly) continue;
+      if ((m.bendingUtilization || 0) < 0.05) continue;
+      globalMaxM = Math.max(globalMaxM, m.maxMoment || 0);
+    }
+    if (globalMaxM < 500) return;
+
+    // Normalize max envelope height visually to ~1.15m in world units (clamped cleanly in pixels)
+    const maxWorldHeight = Math.min(1.4, Math.max(0.55, 68 / Math.max(20, this.camera.pixelsPerMeter)));
+    const mToWorld = maxWorldHeight / globalMaxM;
+
+    const peakCandidates = [];
+    const samples = 14;
+
+    ctx.save();
+    for (const m of members) {
+      if (m.status === 'fractured' || m.tensionOnly) continue;
+      // Pure pin-pin strut with no interior load carries strictly zero moment -> skip envelope
+      if (m.hinge1 && m.hinge2 && !m.interiorLoad) continue;
+      if ((m.bendingUtilization || 0) < 0.05) continue;
+
+      const n1 = nodeMap.get(m.n1);
+      const n2 = nodeMap.get(m.n2);
+      if (!n1 || !n2) continue;
+
+      const x1 = n1.x0 + n1.ux * deformScale;
+      const y1 = n1.y0 + n1.uy * deformScale;
+      const x2 = n2.x0 + n2.ux * deformScale;
+      const y2 = n2.y0 + n2.uy * deformScale;
+      const dx = x2 - x1;
+      const dy = y2 - y1;
+      const L = Math.max(1e-4, Math.hypot(dx, dy));
+      const ux = dx / L;
+      const uy = dy / L;
+      // Local +n normal (-uy, ux); structural tension-side convention draws positive sagging M toward -n!
+      const nx = -uy;
+      const ny = ux;
+
+      // Exact bending moment diagram M_diag(xi):
+      // M_diag(0) = -moment1, M_diag(1) = +moment2, plus interior point-load triangle if present
+      const mStart = -m.moment1;
+      const mEnd = +m.moment2;
+      const il = m.interiorLoad;
+      const evalM = (xi) => {
+        let val = (1 - xi) * mStart + xi * mEnd;
+        if (il) {
+          const a = il.xi;
+          const tri = xi <= a ? il.q * m.length0 * (1 - a) * xi : il.q * m.length0 * a * (1 - xi);
+          val += tri;
+        }
+        return val;
+      };
+
+      // Build ordered parameter list including exact interior load point a so peak kink is sharp
+      const tList = [];
+      for (let i = 0; i <= samples; i++) tList.push(i / samples);
+      if (il && il.xi > 0.02 && il.xi < 0.98) {
+        tList.push(il.xi);
+        tList.sort((a, b) => a - b);
+      }
+
+      const basePts = [];
+      const envPts = [];
+      let localBestAbs = 0;
+      let localBestPt = null;
+      let localBestVal = 0;
+
+      for (const xi of tList) {
+        const mVal = evalM(xi);
+        const bx = x1 + ux * (xi * L);
+        const by = y1 + uy * (xi * L);
+        // Tension side offset: -n * (mVal * mToWorld)
+        const off = -mVal * mToWorld;
+        const ex = bx + nx * off;
+        const ey = by + ny * off;
+        const sb = this.worldToScreen(bx, by);
+        const se = this.worldToScreen(ex, ey);
+        basePts.push(sb);
+        envPts.push(se);
+
+        if (Math.abs(mVal) > localBestAbs) {
+          localBestAbs = Math.abs(mVal);
+          localBestVal = mVal;
+          localBestPt = { sx: se.x, sy: se.y, wx: bx, wy: by, memberId: m.id };
+        }
+      }
+
+      const ratio = m.bendingUtilization || 0;
+      const fillCol = getMomentColorAlpha(ratio, 0.28);
+      const strokeCol = getMomentColorAlpha(ratio, 0.85);
+
+      // Fill polygon between beam centerline and BMD envelope curve
+      ctx.beginPath();
+      ctx.moveTo(basePts[0].x, basePts[0].y);
+      for (let i = 0; i < envPts.length; i++) {
+        ctx.lineTo(envPts[i].x, envPts[i].y);
+      }
+      for (let i = basePts.length - 1; i >= 0; i--) {
+        ctx.lineTo(basePts[i].x, basePts[i].y);
+      }
+      ctx.closePath();
+      ctx.fillStyle = fillCol;
+      ctx.fill();
+
+      // Subtle engineering ordinate hatch lines perpendicular to beam
+      ctx.strokeStyle = getMomentColorAlpha(ratio, 0.42);
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      for (let i = 1; i < basePts.length - 1; i += 2) {
+        ctx.moveTo(basePts[i].x, basePts[i].y);
+        ctx.lineTo(envPts[i].x, envPts[i].y);
+      }
+      ctx.stroke();
+
+      // Crisp envelope crest outline
+      ctx.strokeStyle = strokeCol;
+      ctx.lineWidth = 1.7;
+      ctx.beginPath();
+      ctx.moveTo(envPts[0].x, envPts[0].y);
+      for (let i = 1; i < envPts.length; i++) {
+        ctx.lineTo(envPts[i].x, envPts[i].y);
+      }
+      ctx.stroke();
+
+      if (localBestPt && localBestAbs >= 500) {
+        peakCandidates.push({
+          ...localBestPt,
+          absM: localBestAbs,
+          valM: localBestVal,
+          ratio,
+        });
+      }
+    }
+
+    // Deduplicate nearby peaks (e.g., both sides of the same rigid joint) and show Top 3 callout badges
+    peakCandidates.sort((a, b) => b.absM - a.absM);
+    const topPeaks = [];
+    for (const c of peakCandidates) {
+      const tooClose = topPeaks.some((p) => Math.hypot(p.wx - c.wx, p.wy - c.wy) < 0.45);
+      if (!tooClose) {
+        topPeaks.push(c);
+        if (topPeaks.length >= 3) break;
+      }
+    }
+
+    ctx.font = '700 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    for (let idx = 0; idx < topPeaks.length; idx++) {
+      const p = topPeaks[idx];
+      const tag = `M${idx + 1}: ${(p.absM / 1000).toFixed(1)} kN·m`;
+      const tw = ctx.measureText(tag).width + 10;
+      const bx = p.sx;
+      const by = p.sy - 13;
+
+      ctx.fillStyle = 'rgba(11, 16, 23, 0.92)';
+      ctx.fillRect(bx - tw / 2, by - 8, tw, 16);
+      ctx.strokeStyle = p.ratio >= 0.85 ? '#fb923c' : '#38bdf8';
+      ctx.lineWidth = 1.2;
+      ctx.strokeRect(bx - tw / 2, by - 8, tw, 16);
+      ctx.fillStyle = p.ratio >= 0.85 ? '#fde68a' : '#e0f2fe';
+      ctx.fillText(tag, bx, by);
+
+      // Anchor dot on peak crest
+      ctx.beginPath();
+      ctx.arc(p.sx, p.sy, 3.2, 0, Math.PI * 2);
+      ctx.fillStyle = p.ratio >= 0.85 ? '#f97316' : '#38bdf8';
+      ctx.fill();
+    }
+
+    ctx.restore();
+  }
+
   _drawNode(ctx, n, sx, sy, isHovered, isSelected, showIds) {
     ctx.save();
-    const r = isHovered || isSelected ? 6.5 : 4.5;
+    const isHinge = n.jointType === 'hinge';
+    const r = isHovered || isSelected ? 7.0 : isHinge ? 5.6 : 4.5;
     ctx.beginPath();
     ctx.arc(sx, sy, r, 0, Math.PI * 2);
-    ctx.fillStyle = n.support && n.support !== 'none' ? '#38bdf8' : '#e2e8f0';
-    ctx.fill();
-    ctx.lineWidth = isHovered || isSelected ? 2.2 : 1.4;
-    ctx.strokeStyle = isSelected ? '#facc15' : '#0b1017';
-    ctx.stroke();
+
+    if (isHinge) {
+      // Classic engineering hollow pin-hinge symbol!
+      ctx.fillStyle = '#0b1017';
+      ctx.fill();
+      ctx.lineWidth = isHovered || isSelected ? 2.6 : 2.1;
+      ctx.strokeStyle = isSelected ? '#facc15' : '#38bdf8';
+      ctx.stroke();
+    } else {
+      ctx.fillStyle = n.support && n.support !== 'none' ? '#38bdf8' : '#e2e8f0';
+      ctx.fill();
+      ctx.lineWidth = isHovered || isSelected ? 2.2 : 1.4;
+      ctx.strokeStyle = isSelected ? '#facc15' : '#0b1017';
+      ctx.stroke();
+    }
 
     if (showIds || isHovered || isSelected) {
       ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
       ctx.fillStyle = '#94a3b8';
       ctx.textAlign = 'left';
       ctx.textBaseline = 'bottom';
-      ctx.fillText(n.id, sx + 7, sy - 5);
+      ctx.fillText(isHinge ? `${n.id}(铰)` : n.id, sx + 8, sy - 5);
     }
     ctx.restore();
   }
