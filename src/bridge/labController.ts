@@ -1676,14 +1676,20 @@ class LabController {
     if (this.selectedItem?.type === 'vehicle') {
       const veh = liveVehicles.find((v) => v.id === this.selectedItem!.id);
       if (!veh) return null;
+      // bounds.minY is the top edge of the vehicle's (and any overlapping nearby vehicle's) text label;
+      // leave generous 16px clear spacing above the text label, or flip cleanly below wheels if too close to TopBar.
+      const preferredAboveY = bounds.minY - 16;
+      const flipBelow = preferredAboveY < 48;
+      const vehicleAnchorY = flipBelow ? bounds.maxY + 14 : preferredAboveY;
       return {
         kind: 'vehicle',
         vehicleId: veh.id,
         name: veh.name,
         weightKn: veh.weightKn,
         moving: veh.moving,
+        placement: flipBelow ? 'below' : 'above',
         x: anchorX,
-        y: anchorY,
+        y: vehicleAnchorY,
         canvasW: bounds.canvasW,
         canvasH: bounds.canvasH,
       };

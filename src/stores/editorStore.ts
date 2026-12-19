@@ -37,6 +37,7 @@ export type FloatingCapsulePayload =
       name: string;
       weightKn: number;
       moving: boolean;
+      placement?: 'above' | 'below';
       x: number;
       y: number;
       canvasW: number;

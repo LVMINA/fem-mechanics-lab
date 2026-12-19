@@ -22,13 +22,24 @@ const capsuleStyle = computed(() => {
   const c = capsule.value;
   if (!c) return {};
   // Clamp horizontally so the capsule never clips outside the canvas viewport
-  const halfEst = c.kind === 'members' ? 195 : c.kind === 'node' ? 145 : 150;
+  const halfEst = c.kind === 'members' ? 195 : c.kind === 'node' ? 145 : 170;
   const clampedX = Math.max(halfEst + 10, Math.min(c.canvasW - halfEst - 10, c.x));
-  // Keep below top HUD margin & above bottom legend margin
-  const clampedY = Math.max(44, Math.min(c.canvasH - 64, c.y));
+  if (c.kind === 'vehicle' && c.placement === 'below') {
+    // Flipped below vehicle when near top HUD bar: anchor top edge cleanly below wheels
+    const clampedTop = Math.max(12, Math.min(c.canvasH - 96, c.y));
+    return {
+      left: `${Math.round(clampedX)}px`,
+      top: `${Math.round(clampedTop)}px`,
+      transform: 'translate(-50%, 0%)',
+    };
+  }
+  // Keep below top HUD margin & above bottom legend margin (anchor is capsule bottom edge)
+  const minBottomY = c.kind === 'vehicle' ? 48 : 44;
+  const clampedY = Math.max(minBottomY, Math.min(c.canvasH - 64, c.y));
   return {
     left: `${Math.round(clampedX)}px`,
     top: `${Math.round(clampedY)}px`,
+    transform: 'translate(-50%, -100%)',
   };
 });
 </script>

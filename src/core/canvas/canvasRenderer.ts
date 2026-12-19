@@ -1029,17 +1029,12 @@ export class FemCanvasRenderer {
     ctx.stroke();
   }
 
-  private _drawBridgeVehicles(
-    ctx: CanvasRenderingContext2D,
+  private _computeBridgeVehicleLayout(
     frameState: SimulationFrameState,
-    deformScale: number,
-    hoveredItem: RenderState['hoveredItem'],
-    selectedItem: RenderState['selectedItem']
-  ): void {
+    deformScale: number
+  ) {
     const b = frameState.bridgeState;
-    if (!b || !b.vehicles || b.vehicles.length === 0) return;
-
-    const spanLen = Math.max(1e-6, b.spanEnd - b.spanStart);
+    if (!b || !b.vehicles || b.vehicles.length === 0) return [];
 
     // Precompute screen positions so nearby vehicles can cleanly stagger label heights without overlap
     const items = b.vehicles.map((v, idx) => {
@@ -1058,10 +1053,15 @@ export class FemCanvasRenderer {
       const tiltScreen = Math.atan2(spR.y - spL.y, Math.max(4, spR.x - spL.x));
       const clampedTilt = Math.max(-0.48, Math.min(0.48, tiltScreen));
 
-      return { v, idx, hasWB, spC, spL, spR, tilt: clampedTilt, labelTier: 0 };
+      const wheelSpanPx = hasWB
+        ? Math.max(20, Math.hypot(spR.x - spL.x, spR.y - spL.y))
+        : 18;
+      const bodyW = Math.max(34, wheelSpanPx + 16);
+
+      return { v, idx, hasWB, spC, spL, spR, tilt: clampedTilt, wheelSpanPx, bodyW, labelTier: 0 };
     });
 
-    // Assign vertical label tiers when horizontal distance between vehicles < 74px
+    // Assign vertical label tiers when horizontal distance between vehicles < 76px
     const sortedByX = items.slice().sort((a, bItem) => a.spC.x - bItem.spC.x);
     const tierLastX: number[] = [];
     for (const item of sortedByX) {
@@ -1073,17 +1073,29 @@ export class FemCanvasRenderer {
       tierLastX[assigned] = item.spC.x;
     }
 
+    return items;
+  }
+
+  private _drawBridgeVehicles(
+    ctx: CanvasRenderingContext2D,
+    frameState: SimulationFrameState,
+    deformScale: number,
+    hoveredItem: RenderState['hoveredItem'],
+    selectedItem: RenderState['selectedItem']
+  ): void {
+    const b = frameState.bridgeState;
+    if (!b || !b.vehicles || b.vehicles.length === 0) return;
+
+    const spanLen = Math.max(1e-6, b.spanEnd - b.spanStart);
+    const items = this._computeBridgeVehicleLayout(frameState, deformScale);
+
     for (const item of items) {
-      const { v, hasWB, spC, spL, spR, tilt, labelTier } = item;
+      const { v, hasWB, spC, tilt, wheelSpanPx, bodyW, labelTier } = item;
       const isHovered = hoveredItem?.type === 'vehicle' && hoveredItem.id === v.id;
       const isSelected = selectedItem?.type === 'vehicle' && selectedItem.id === v.id;
       const isUnsupported = v.status === 'unsupported';
       const isDisabled = !v.enabled;
 
-      const wheelSpanPx = hasWB
-        ? Math.max(20, Math.hypot(spR.x - spL.x, spR.y - spL.y))
-        : 18;
-      const bodyW = Math.max(34, wheelSpanPx + 16);
       const bodyH = 21;
       const wheelR = 3.4;
 
@@ -1757,11 +1769,29 @@ export class FemCanvasRenderer {
         expand(p.x, p.y, 12);
       }
     } else if (selectedItem?.type === 'vehicle' && frameState.bridgeState) {
-      const v = frameState.bridgeState.vehicles.find((x) => x.id === selectedItem.id);
-      if (v) {
-        const wy = this._interpolateDeckVisualY(frameState, v.x, deformScale);
-        const sp = this.worldToScreen(v.x, wy);
-        expand(sp.x, sp.y - 34, 24);
+      const items = this._computeBridgeVehicleLayout(frameState, deformScale);
+      const target = items.find((x) => x.v.id === selectedItem.id);
+      if (target) {
+        const bodyH = 21;
+        const labelTopOf = (it: (typeof items)[number]) => {
+          const arrowBaseY = it.spC.y - bodyH - 9;
+          const arrowTopY = arrowBaseY - 26 - it.labelTier * 30;
+          // topLine baseline is at arrowTopY - 14 with 10.5px bold font (~12px ascender)
+          return arrowTopY - 26;
+        };
+        let topY = labelTopOf(target);
+        // Also clear any nearby vehicle's staggered label inside the capsule's horizontal span
+        for (const other of items) {
+          if (other.v.id === target.v.id) continue;
+          if (Math.abs(other.spC.x - target.spC.x) < 190) {
+            topY = Math.min(topY, labelTopOf(other));
+          }
+        }
+        const halfW = Math.max(20, target.bodyW * 0.5 + 4);
+        minX = target.spC.x - halfW;
+        maxX = target.spC.x + halfW;
+        minY = topY;
+        maxY = target.spC.y + 4;
       }
     }
 
