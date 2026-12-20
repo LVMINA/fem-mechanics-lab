@@ -49,6 +49,20 @@ function vehicleSpanPct(x: number): number {
   return Math.round(((x - editorStore.spanStart) / span) * 100);
 }
 
+function vehicleMinX(wheelbase: number): number {
+  const halfWb = Math.max(0, wheelbase * 0.5);
+  const minX = editorStore.spanStart + halfWb;
+  const maxX = editorStore.spanEnd - halfWb;
+  return minX >= maxX ? 0.5 * (editorStore.spanStart + editorStore.spanEnd) : minX;
+}
+
+function vehicleMaxX(wheelbase: number): number {
+  const halfWb = Math.max(0, wheelbase * 0.5);
+  const minX = editorStore.spanStart + halfWb;
+  const maxX = editorStore.spanEnd - halfWb;
+  return minX >= maxX ? 0.5 * (editorStore.spanStart + editorStore.spanEnd) : maxX;
+}
+
 function vehicleMotionIcon(mode: VehicleMotionMode): string {
   if (mode === 'loop') return '↻';
   if (mode === 'stop') return '→|';
@@ -606,8 +620,8 @@ function onSliderEnd(): void {
                   </div>
                   <input
                     type="range"
-                    :min="editorStore.spanStart"
-                    :max="Math.max(editorStore.spanStart + 1, editorStore.spanEnd)"
+                    :min="vehicleMinX(v.wheelbase)"
+                    :max="Math.max(vehicleMinX(v.wheelbase), vehicleMaxX(v.wheelbase))"
                     step="0.1"
                     :value="v.x"
                     @pointerdown="onSliderStart"

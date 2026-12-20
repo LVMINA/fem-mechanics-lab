@@ -32,6 +32,7 @@ import {
 } from '../core/snapshot';
 import { BlueprintHistoryStack } from '../core/history';
 import {
+  clampVehicleCenterX,
   createSaveEnvelope,
   migrateLegacyBridgeVehicles,
   normalizeVehicleDef,
@@ -600,7 +601,7 @@ class LabController {
       this.blueprint.config.spanEnd = spanEnd;
       const vehicles = this._ensureBridgeVehicles();
       for (const v of vehicles) {
-        v.x = Math.max(spanStart, Math.min(spanEnd, v.x));
+        v.x = clampVehicleCenterX(v.x, v.wheelbase, spanStart, spanEnd);
       }
       this._syncLegacyConfigFromVehicles();
     } else if (this.blueprint.experimentType === 'bridge') {
@@ -1068,9 +1069,15 @@ class LabController {
 
     // Pick a clean non-overlapping starting fraction (1/4, 3/4, 1/2, 1/3, 2/3...)
     const candidateFracs = [0.25, 0.75, 0.5, 0.35, 0.65, 0.15, 0.85];
-    let spawnX = spanStart + spanLen * 0.5;
+    const defaultWheelbase = 1.6;
+    let spawnX = clampVehicleCenterX(spanStart + spanLen * 0.5, defaultWheelbase, spanStart, spanEnd);
     for (const frac of candidateFracs) {
-      const cx = Math.round((spanStart + spanLen * frac) * 20) / 20;
+      const cx = clampVehicleCenterX(
+        Math.round((spanStart + spanLen * frac) * 20) / 20,
+        defaultWheelbase,
+        spanStart,
+        spanEnd
+      );
       if (vehicles.every((v) => Math.abs(v.x - cx) >= 1.2)) {
         spawnX = cx;
         break;
@@ -1083,7 +1090,7 @@ class LabController {
         name: `${num}号车`,
         weightKn: 320,
         x: spawnX,
-        wheelbase: 1.6,
+        wheelbase: defaultWheelbase,
         speed: vehicles.length % 2 === 1 ? -2.0 : 2.0,
         moving: false,
         motionMode: 'pingpong',
@@ -1121,7 +1128,12 @@ class LabController {
       ...deepClone(src),
       id,
       name: `${num}号车`,
-      x: Math.round(Math.max(spanStart, Math.min(spanEnd, src.x + offset)) * 20) / 20,
+      x: clampVehicleCenterX(
+        Math.round((src.x + offset) * 20) / 20,
+        src.wheelbase,
+        spanStart,
+        spanEnd
+      ),
     };
     vehicles.push(copy);
     this._syncLegacyConfigFromVehicles();
@@ -1194,11 +1206,15 @@ class LabController {
     if (patch.weightKn !== undefined) {
       v.weightKn = Math.max(0, Math.min(2000, Number(patch.weightKn) || 0));
     }
-    if (patch.x !== undefined) {
-      v.x = Math.round(Math.max(spanStart, Math.min(spanEnd, Number(patch.x))) * 20) / 20;
-    }
     if (patch.wheelbase !== undefined) {
       v.wheelbase = Math.round(Math.max(0, Math.min(6, Number(patch.wheelbase) || 0)) * 10) / 10;
+    }
+    if (patch.x !== undefined) {
+      const roundedX = Math.round(Number(patch.x) * 20) / 20;
+      v.x = clampVehicleCenterX(roundedX, v.wheelbase, spanStart, spanEnd);
+    } else if (patch.wheelbase !== undefined) {
+      // Widening wheelbase near bridge ends automatically pulls center X back inside safe deck bounds
+      v.x = clampVehicleCenterX(v.x, v.wheelbase, spanStart, spanEnd);
     }
     if (patch.speed !== undefined) {
       v.speed = Math.round(Math.max(-10, Math.min(10, Number(patch.speed) || 0)) * 10) / 10;
@@ -1218,19 +1234,25 @@ class LabController {
 
   setVehicleFraction(vehicleId: string, frac: number): void {
     if (this.experimentType !== 'bridge') return;
+    const vehicles = this._ensureBridgeVehicles();
+    const target = vehicles.find((item) => item.id === vehicleId);
     const start = this.blueprint.config.spanStart ?? 0;
     const end = this.blueprint.config.spanEnd ?? 12;
-    const x = Math.round((start + (end - start) * frac) * 20) / 20;
+    const rawX = Math.round((start + (end - start) * frac) * 20) / 20;
+    const x = clampVehicleCenterX(rawX, target?.wheelbase ?? 0, start, end);
     this.updateVehicle(vehicleId, { x, moving: false }, true);
     this._showToast(`已定位至 ${(frac * 100).toFixed(0)}% 跨 (x = ${x.toFixed(2)} m)`);
   }
 
   dragVehiclePosition(vehicleId: string, wx: number, shiftSnap: boolean): void {
     if (this.experimentType !== 'bridge') return;
+    const vehicles = this._ensureBridgeVehicles();
+    const target = vehicles.find((item) => item.id === vehicleId);
+    const wheelbase = target?.wheelbase ?? 0;
     const spanStart = this.blueprint.config.spanStart ?? 0;
     const spanEnd = this.blueprint.config.spanEnd ?? 12;
     const spanLen = Math.max(1e-3, spanEnd - spanStart);
-    let targetX = Math.max(spanStart, Math.min(spanEnd, wx));
+    let targetX = clampVehicleCenterX(wx, wheelbase, spanStart, spanEnd);
     if (shiftSnap) {
       // Shift snaps cleanly to 1/4, 1/2, 3/4 span milestones!
       const milestones = [0.25, 0.5, 0.75].map((f) => spanStart + spanLen * f);
@@ -1243,9 +1265,9 @@ class LabController {
           best = m;
         }
       }
-      targetX = Math.round(best * 20) / 20;
+      targetX = clampVehicleCenterX(Math.round(best * 20) / 20, wheelbase, spanStart, spanEnd);
     } else {
-      targetX = Math.round(targetX * 20) / 20;
+      targetX = clampVehicleCenterX(Math.round(targetX * 20) / 20, wheelbase, spanStart, spanEnd);
     }
     this.updateVehicle(vehicleId, { x: targetX, moving: false }, false);
   }

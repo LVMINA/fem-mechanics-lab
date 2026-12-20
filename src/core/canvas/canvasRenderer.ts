@@ -214,9 +214,10 @@ export class FemCanvasRenderer {
       }
     }
 
-    // Bending Moment Diagram (BMD) translucent filled envelopes + Top 3 Peak Badges in 'moment' view
+    // Bending Moment Diagram (BMD) translucent filled envelopes in 'moment' view
+    let bmdTopPeaks: PeakCandidate[] = [];
     if (viewMode === 'moment' && members.length > 0) {
-      this._drawBendingMomentEnvelopes(ctx, members, nodeMap, deformScale);
+      bmdTopPeaks = this._drawBendingMomentEnvelopes(ctx, members, nodeMap, deformScale);
     }
 
     // Supports & Nodes
@@ -238,12 +239,24 @@ export class FemCanvasRenderer {
       this._drawPressTopPlaten(ctx, frameState, blueprint, deformScale);
     }
 
+    let vehicleAvoidBoxes: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
     if (blueprint.experimentType === 'bridge' && frameState?.bridgeState) {
-      this._drawBridgeVehicles(ctx, frameState, deformScale, hoveredItem, selectedItem);
+      vehicleAvoidBoxes = this._drawBridgeVehicles(
+        ctx,
+        frameState,
+        deformScale,
+        hoveredItem,
+        selectedItem
+      );
     }
 
     if (showReactions && frameState) {
       this._drawSupportReactions(ctx, nodes);
+    }
+
+    // Draw BMD Top 3 Peak Badges above vehicles so signed peak callouts are never obscured
+    if (bmdTopPeaks.length > 0) {
+      this._drawBendingMomentBadges(ctx, bmdTopPeaks, vehicleAvoidBoxes);
     }
 
     if (editorPreview) {
@@ -762,14 +775,14 @@ export class FemCanvasRenderer {
     members: MemberFrameState[],
     nodeMap: Map<string, NodeFrameState>,
     deformScale: number
-  ): void {
+  ): PeakCandidate[] {
     let globalMaxM = 0;
     for (const m of members) {
       if (m.status === 'fractured' || m.tensionOnly) continue;
       if ((m.bendingUtilization || 0) < 0.05) continue;
       globalMaxM = Math.max(globalMaxM, m.maxMoment || 0);
     }
-    if (globalMaxM < 500) return;
+    if (globalMaxM < 500) return [];
 
     const maxWorldHeight = Math.min(1.4, Math.max(0.55, 68 / Math.max(20, this.camera.pixelsPerMeter)));
     const mToWorld = maxWorldHeight / globalMaxM;
@@ -905,21 +918,86 @@ export class FemCanvasRenderer {
       }
     }
 
+    ctx.restore();
+    return topPeaks;
+  }
+
+  private _drawBendingMomentBadges(
+    ctx: CanvasRenderingContext2D,
+    topPeaks: PeakCandidate[],
+    avoidBoxes: Array<{ x1: number; y1: number; x2: number; y2: number }> = []
+  ): void {
+    ctx.save();
     ctx.font = '700 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
+    const placedBoxes: Array<{ x1: number; y1: number; x2: number; y2: number }> = avoidBoxes.slice();
+    const boxH = 16;
+
     for (let idx = 0; idx < topPeaks.length; idx++) {
       const p = topPeaks[idx];
-      const tag = `M${idx + 1}: ${(p.absM / 1000).toFixed(1)} kN·m`;
+      const signedKnm = p.valM / 1000;
+      const sign = signedKnm >= 0 ? '+' : '-';
+      const tag = `#${idx + 1} [${p.memberId}] ${sign}${Math.abs(signedKnm).toFixed(1)} kN·m`;
       const tw = ctx.measureText(tag).width + 10;
-      const bx = p.sx;
-      const by = p.sy - 13;
+      const halfW = tw / 2;
+      const prefDir = p.valM >= 0 ? 1 : -1;
+      const candidates: Array<[number, number]> = [
+        [0, prefDir * 14],
+        [0, -prefDir * 14],
+        [0, prefDir * 34],
+        [-(halfW + 14), prefDir * 14],
+        [halfW + 14, prefDir * 14],
+        [-(halfW + 14), -prefDir * 18],
+        [halfW + 14, -prefDir * 18],
+        [0, -prefDir * 34],
+        [0, prefDir * 54],
+      ];
 
-      ctx.fillStyle = 'rgba(11, 16, 23, 0.92)';
-      ctx.fillRect(bx - tw / 2, by - 8, tw, 16);
-      ctx.strokeStyle = p.ratio >= 0.85 ? '#fb923c' : '#38bdf8';
+      let bx = Math.max(halfW + 8, Math.min(this.width - halfW - 8, p.sx));
+      let by = Math.max(12, Math.min(this.height - 12, p.sy + candidates[0][1]));
+      for (const [dxOff, dyOff] of candidates) {
+        const candX = Math.max(halfW + 8, Math.min(this.width - halfW - 8, p.sx + dxOff));
+        const candY = Math.max(12, Math.min(this.height - 12, p.sy + dyOff));
+        const cand = {
+          x1: candX - halfW - 3,
+          y1: candY - boxH / 2 - 2,
+          x2: candX + halfW + 3,
+          y2: candY + boxH / 2 + 2,
+        };
+        const overlaps = placedBoxes.some(
+          (b) => cand.x1 < b.x2 && cand.x2 > b.x1 && cand.y1 < b.y2 && cand.y2 > b.y1
+        );
+        if (!overlaps) {
+          bx = candX;
+          by = candY;
+          break;
+        }
+      }
+      placedBoxes.push({
+        x1: bx - halfW - 3,
+        y1: by - boxH / 2 - 2,
+        x2: bx + halfW + 3,
+        y2: by + boxH / 2 + 2,
+      });
+
+      const strokeCol = p.ratio >= 0.85 ? '#fb923c' : '#38bdf8';
+      if (Math.hypot(bx - p.sx, by - p.sy) > 16) {
+        const edgeX = Math.max(bx - halfW, Math.min(bx + halfW, p.sx));
+        const edgeY = Math.max(by - boxH / 2, Math.min(by + boxH / 2, p.sy));
+        ctx.strokeStyle = p.ratio >= 0.85 ? 'rgba(251, 146, 60, 0.7)' : 'rgba(56, 189, 248, 0.7)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(p.sx, p.sy);
+        ctx.lineTo(edgeX, edgeY);
+        ctx.stroke();
+      }
+
+      ctx.fillStyle = 'rgba(11, 16, 23, 0.94)';
+      ctx.fillRect(bx - halfW, by - boxH / 2, tw, boxH);
+      ctx.strokeStyle = strokeCol;
       ctx.lineWidth = 1.2;
-      ctx.strokeRect(bx - tw / 2, by - 8, tw, 16);
+      ctx.strokeRect(bx - halfW, by - boxH / 2, tw, boxH);
       ctx.fillStyle = p.ratio >= 0.85 ? '#fde68a' : '#e0f2fe';
       ctx.fillText(tag, bx, by);
 
@@ -1082,15 +1160,30 @@ export class FemCanvasRenderer {
     deformScale: number,
     hoveredItem: RenderState['hoveredItem'],
     selectedItem: RenderState['selectedItem']
-  ): void {
+  ): Array<{ x1: number; y1: number; x2: number; y2: number }> {
+    const avoidBoxes: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
     const b = frameState.bridgeState;
-    if (!b || !b.vehicles || b.vehicles.length === 0) return;
+    if (!b || !b.vehicles || b.vehicles.length === 0) return avoidBoxes;
 
     const spanLen = Math.max(1e-6, b.spanEnd - b.spanStart);
     const items = this._computeBridgeVehicleLayout(frameState, deformScale);
 
     for (const item of items) {
       const { v, hasWB, spC, tilt, wheelSpanPx, bodyW, labelTier } = item;
+      avoidBoxes.push(
+        {
+          x1: spC.x - bodyW * 0.5 - 6,
+          y1: spC.y - 34,
+          x2: spC.x + bodyW * 0.5 + 6,
+          y2: spC.y + 4,
+        },
+        {
+          x1: spC.x - 56,
+          y1: spC.y - (78 + labelTier * 30) - 20,
+          x2: spC.x + 56,
+          y2: spC.y - 26,
+        }
+      );
       const isHovered = hoveredItem?.type === 'vehicle' && hoveredItem.id === v.id;
       const isSelected = selectedItem?.type === 'vehicle' && selectedItem.id === v.id;
       const isUnsupported = v.status === 'unsupported';
@@ -1220,6 +1313,7 @@ export class FemCanvasRenderer {
 
       ctx.restore();
     }
+    return avoidBoxes;
   }
 
   _interpolateDeckVisualY(

@@ -20,6 +20,7 @@ import {
 } from '../backendInterface.ts';
 import { computeSectionProps, getMaterial } from '../materials.ts';
 import {
+  clampVehicleCenterX,
   migrateLegacyBridgeVehicles,
   normalizeVehicleDef,
   type BlueprintConfig,
@@ -452,7 +453,12 @@ export class FrameFemBackend extends SimulationBackend {
               v0.weightKn = Number.isFinite(rawKn) ? Math.max(0, Math.min(2000, rawKn)) : 0;
             }
             if (experimentConfig.loadX !== undefined) {
-              v0.x = Math.max(spanStart, Math.min(spanEnd, Number(experimentConfig.loadX)));
+              v0.x = clampVehicleCenterX(
+                Number(experimentConfig.loadX),
+                v0.wheelbase,
+                spanStart,
+                spanEnd
+              );
             }
             if (experimentConfig.movingLoad !== undefined) {
               v0.moving = Boolean(experimentConfig.movingLoad);
@@ -468,7 +474,7 @@ export class FrameFemBackend extends SimulationBackend {
         id: def.id,
         name: def.name,
         weightKn: def.weightKn,
-        x: Math.max(spanStart, Math.min(spanEnd, def.x)),
+        x: clampVehicleCenterX(def.x, def.wheelbase, spanStart, spanEnd),
         y: 0,
         tiltRad: 0,
         wheelbase: def.wheelbase,
@@ -546,11 +552,22 @@ export class FrameFemBackend extends SimulationBackend {
           );
           const prev = prevMap.get(def.id);
           const sameSpeedMag = prev && Math.abs(Math.abs(prev.speed) - Math.abs(def.speed)) < 1e-6 && Math.sign(prev.speed) === Math.sign(def.speed);
+          const clampedX = clampVehicleCenterX(
+            def.x,
+            def.wheelbase,
+            this.bridgeState!.spanStart,
+            this.bridgeState!.spanEnd
+          );
+          const keepUnsupported =
+            prev?.status === 'unsupported' &&
+            Math.abs(prev.x - clampedX) < 1e-4 &&
+            Math.abs(prev.wheelbase - def.wheelbase) < 1e-4 &&
+            this._hasUnsupportedWheelAt(clampedX, def.wheelbase);
           return {
             id: def.id,
             name: def.name,
             weightKn: def.weightKn,
-            x: Math.max(this.bridgeState!.spanStart, Math.min(this.bridgeState!.spanEnd, def.x)),
+            x: clampedX,
             y: prev ? prev.y : 0,
             tiltRad: prev ? prev.tiltRad : 0,
             wheelbase: def.wheelbase,
@@ -559,7 +576,7 @@ export class FrameFemBackend extends SimulationBackend {
             moving: def.moving,
             motionMode: def.motionMode,
             enabled: def.enabled,
-            status: !def.enabled ? 'disabled' : prev?.status === 'unsupported' && Math.abs(prev.x - def.x) < 1e-4 ? 'unsupported' : 'active',
+            status: !def.enabled ? 'disabled' : keepUnsupported ? 'unsupported' : 'active',
             wheels: prev ? prev.wheels : [],
           };
         });
@@ -596,11 +613,15 @@ export class FrameFemBackend extends SimulationBackend {
               v0.weightKn = Math.max(0, Number(patch.loadForceKn));
             }
             if (patch.loadX !== undefined) {
-              v0.x = Math.max(
+              v0.x = clampVehicleCenterX(
+                Number(patch.loadX),
+                v0.wheelbase,
                 this.bridgeState.spanStart,
-                Math.min(this.bridgeState.spanEnd, Number(patch.loadX))
+                this.bridgeState.spanEnd
               );
-              if (v0.enabled) v0.status = 'active';
+              if (v0.enabled && !this._hasUnsupportedWheelAt(v0.x, v0.wheelbase)) {
+                v0.status = 'active';
+              }
             }
             if (patch.movingLoad !== undefined) {
               v0.moving = Boolean(patch.movingLoad);
@@ -769,9 +790,25 @@ export class FrameFemBackend extends SimulationBackend {
       if (spanLen > 1e-3) {
         const margin = Math.min(0.25, spanLen * 0.03);
         for (const v of this.bridgeState.vehicles) {
-          if (!v.enabled || !v.moving || v.status === 'unsupported') continue;
-          if (Math.abs(v.currentSpeed) < 1e-6) continue;
+          if (!v.enabled || !v.moving) continue;
           const halfWB = Math.max(0, v.wheelbase * 0.5);
+          if (v.status === 'unsupported') {
+            const safeX = clampVehicleCenterX(
+              v.x,
+              v.wheelbase,
+              this.bridgeState.spanStart,
+              this.bridgeState.spanEnd
+            );
+            // Recover ONLY if vehicle was stranded solely by boundary overhang on an intact deck;
+            // keep halted when the deck beneath is genuinely fractured or missing.
+            if (Math.abs(safeX - v.x) > 1e-5 && !this._hasUnsupportedWheelAt(safeX, v.wheelbase)) {
+              v.x = safeX;
+              v.status = 'active';
+            } else {
+              continue;
+            }
+          }
+          if (Math.abs(v.currentSpeed) < 1e-6) continue;
           let minX = this.bridgeState.spanStart + Math.max(margin, halfWB);
           let maxX = this.bridgeState.spanEnd - Math.max(margin, halfWB);
           if (minX > maxX) {
@@ -872,6 +909,10 @@ export class FrameFemBackend extends SimulationBackend {
       node.reactionFx = this.constrainedDofs[base] ? fInt[base] - fExt[base] : 0;
       node.reactionFy = this.constrainedDofs[base + 1] ? fInt[base + 1] - fExt[base + 1] : 0;
       node.reactionMz = this.constrainedDofs[base + 2] && node.support === 'fixed' ? fInt[base + 2] - fExt[base + 2] : 0;
+    }
+
+    if (this.bridgeState) {
+      this._refreshVehicleWheelKinematics();
     }
 
     if (this.pressState) {
@@ -1018,17 +1059,9 @@ export class FrameFemBackend extends SimulationBackend {
               });
             }
 
-            const xLcur = nL.x0 + this.u[leftIdx * 3];
-            const yLcur = nL.y0 + this.u[leftIdx * 3 + 1];
-            const xRcur = nR.x0 + this.u[rightIdx * 3];
-            const yRcur = nR.y0 + this.u[rightIdx * 3 + 1];
-            const EI = Math.max(1, candidate.E * candidate.inertia);
-            const bubbleDisp =
-              candidate.tensionOnly || wheelP <= 0
-                ? 0
-                : -(qDown * L0 * L0 * L0 * a * a * a * b * b * b) / (3 * EI);
-            const wheelY = yLcur * b + yRcur * a + bubbleDisp * cLR;
-            singleSlopeRad = Math.atan2(yRcur - yLcur, Math.max(1e-4, xRcur - xLcur));
+            const evalWheel = this._evaluateWheelOnBeam(candidate, wx);
+            const wheelY = evalWheel.y;
+            singleSlopeRad = evalWheel.slopeRad;
 
             wheelsOut.push({
               x: wx,
@@ -1128,6 +1161,204 @@ export class FrameFemBackend extends SimulationBackend {
     } else if (this.bridgeState) {
       this._syncPrimaryBridgeSummary();
     }
+  }
+
+  private _hasUnsupportedWheelAt(cx: number, wheelbase: number): boolean {
+    const hasDeckMembers = this.members.some((el) => el.isDeck);
+    const wheelCoords: number[] =
+      wheelbase > 1e-4 ? [cx - wheelbase * 0.5, cx + wheelbase * 0.5] : [cx];
+    for (const wx of wheelCoords) {
+      let candidate = this._findBridgeLoadMember(wx, true);
+      if (!candidate && !hasDeckMembers) {
+        candidate = this._findBridgeLoadMember(wx, false);
+      }
+      if (!candidate) {
+        if (!hasDeckMembers && this.nodes.length > 0) {
+          const hasNodeNearby = this.nodes.some(
+            (n) => !n.detached && Math.abs(n.x0 - wx) <= 0.5
+          );
+          if (hasNodeNearby) continue;
+        }
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Evaluate exact Euler-Bernoulli wheel vertical position and tangent slope on a beam member
+   * using the current nodal displacements & rotations (complete cubic Hermite + static condensation
+   * for hinged ends + superposed fixed-fixed interior load bubbles).
+   */
+  private _evaluateWheelOnBeam(
+    el: InternalMember,
+    wx: number
+  ): { y: number; slopeRad: number } {
+    const n1 = this.nodes[el.i1];
+    const n2 = this.nodes[el.i2];
+    const n1IsLeft = n1.x0 <= n2.x0;
+    const leftIdx = n1IsLeft ? el.i1 : el.i2;
+    const rightIdx = n1IsLeft ? el.i2 : el.i1;
+    const nL = this.nodes[leftIdx];
+    const nR = this.nodes[rightIdx];
+
+    const dx0 = nR.x0 - nL.x0;
+    const dy0 = nR.y0 - nL.y0;
+    const spanX = Math.max(1e-6, dx0);
+    const xi = Math.max(0, Math.min(1, (wx - nL.x0) / spanX));
+    const b = 1 - xi;
+
+    const xLcur = nL.x0 + this.u[leftIdx * 3];
+    const yLcur = nL.y0 + this.u[leftIdx * 3 + 1];
+    const xRcur = nR.x0 + this.u[rightIdx * 3];
+    const yRcur = nR.y0 + this.u[rightIdx * 3 + 1];
+
+    const dxCur = xRcur - xLcur;
+    const dyCur = yRcur - yLcur;
+    const Lcur = Math.max(1e-4, Math.hypot(dxCur, dyCur));
+    const cCur = dxCur / Lcur;
+    const chordSlope = Math.atan2(dyCur, Math.max(1e-4, dxCur));
+
+    const EI = el.E * el.inertia;
+    if (el.tensionOnly || EI <= 1) {
+      return { y: yLcur * b + yRcur * xi, slopeRad: chordSlope };
+    }
+
+    const phi0 = Math.atan2(dy0, dx0);
+    const phiCur = Math.atan2(dyCur, dxCur);
+    const chordRot = Math.atan2(Math.sin(phiCur - phi0), Math.cos(phiCur - phi0));
+
+    const hingeL = n1IsLeft ? el.hinge1 : el.hinge2;
+    const hingeR = n1IsLeft ? el.hinge2 : el.hinge1;
+    const L0 = el.L0;
+    const kb = EI / L0;
+
+    let mLff = 0;
+    let mRff = 0;
+    let vBubble = 0;
+    let dvBubbleDxi = 0;
+    for (let k = 0; k < el.interiorLoads.length; k++) {
+      const il = el.interiorLoads[k];
+      const aLR = n1IsLeft ? il.xi : 1 - il.xi;
+      const bLR = 1 - aLR;
+      const qLR = n1IsLeft ? il.q : -il.q;
+      mLff += qLR * L0 * aLR * bLR * bLR;
+      mRff -= qLR * L0 * aLR * aLR * bLR;
+
+      let shape = 0;
+      let dShape = 0;
+      if (xi <= aLR) {
+        const c1 = 3 * aLR;
+        const c2 = 1 + 2 * aLR;
+        shape = (xi * xi * bLR * bLR * (c1 - c2 * xi)) / 6;
+        dShape = (bLR * bLR * xi * (2 * c1 - 3 * c2 * xi)) / 6;
+      } else {
+        const s = 1 - xi;
+        const c1 = 3 * bLR;
+        const c2 = 1 + 2 * bLR;
+        shape = (s * s * aLR * aLR * (c1 - c2 * s)) / 6;
+        dShape = -(aLR * aLR * s * (2 * c1 - 3 * c2 * s)) / 6;
+      }
+      const scale = (qLR * L0 * L0 * L0) / EI;
+      vBubble -= scale * shape;
+      dvBubbleDxi -= scale * dShape;
+    }
+
+    const rawThL = this.u[leftIdx * 3 + 2] - chordRot;
+    const rawThR = this.u[rightIdx * 3 + 2] - chordRot;
+    let thL = rawThL;
+    let thR = rawThR;
+    if (hingeL && hingeR) {
+      thL = (-2 * mLff + mRff) / (6 * kb);
+      thR = (mLff - 2 * mRff) / (6 * kb);
+    } else if (hingeL && !hingeR) {
+      thL = -0.5 * rawThR - mLff / (4 * kb);
+      thR = rawThR;
+    } else if (!hingeL && hingeR) {
+      thL = rawThL;
+      thR = -0.5 * rawThL - mRff / (4 * kb);
+    }
+
+    const h2 = xi * b * b * Lcur;
+    const h4 = -xi * xi * b * Lcur;
+    const vLocal = h2 * thL + h4 * thR + vBubble;
+
+    const dh2 = 1 - 4 * xi + 3 * xi * xi;
+    const dh4 = -2 * xi + 3 * xi * xi;
+    const localSlope = dh2 * thL + dh4 * thR + dvBubbleDxi / Math.max(1e-4, Lcur);
+
+    const wheelY = yLcur * b + yRcur * xi + vLocal * cCur;
+    return { y: wheelY, slopeRad: chordSlope + localSlope };
+  }
+
+  /**
+   * Re-evaluate vehicle wheel vertical positions and chassis tilt using the converged
+   * current-step displacements `this.u` after Newton-Raphson convergence.
+   */
+  private _refreshVehicleWheelKinematics(): void {
+    if (!this.bridgeState) return;
+    const memberById = new Map<string, InternalMember>();
+    for (const el of this.members) {
+      memberById.set(el.id, el);
+    }
+
+    const refreshedLoads: ExternalLoadView[] = [];
+    for (const v of this.bridgeState.vehicles) {
+      if (!v.enabled || v.wheels.length === 0) continue;
+
+      let singleSlopeRad = v.tiltRad;
+      for (const w of v.wheels) {
+        if (!w.supported) continue;
+        if (w.memberId) {
+          const el = memberById.get(w.memberId);
+          if (el) {
+            const evaluated = this._evaluateWheelOnBeam(el, w.x);
+            w.y = evaluated.y;
+            singleSlopeRad = evaluated.slopeRad;
+          }
+        } else if (this.nodes.length > 0) {
+          let bestIdx = -1;
+          let bestDist = 0.5;
+          for (let i = 0; i < this.nodes.length; i++) {
+            if (this.nodes[i].detached) continue;
+            const d = Math.abs(this.nodes[i].x0 - w.x);
+            if (d <= bestDist) {
+              bestDist = d;
+              bestIdx = i;
+            }
+          }
+          if (bestIdx >= 0) {
+            w.y = this.nodes[bestIdx].y0 + this.u[bestIdx * 3 + 1];
+          }
+        }
+
+        if (w.force > 0) {
+          refreshedLoads.push({
+            x: w.x,
+            y: w.y,
+            fx: 0,
+            fy: -w.force,
+            label: `${(w.force / 1000).toFixed(0)} kN`,
+            kind: 'bridge-load',
+          });
+        }
+      }
+
+      const supportedWheels = v.wheels.filter((w) => w.supported);
+      if (supportedWheels.length === 2) {
+        v.y = 0.5 * (supportedWheels[0].y + supportedWheels[1].y);
+        v.tiltRad = Math.atan2(
+          supportedWheels[1].y - supportedWheels[0].y,
+          Math.max(1e-4, supportedWheels[1].x - supportedWheels[0].x)
+        );
+      } else if (supportedWheels.length === 1) {
+        v.y = supportedWheels[0].y;
+        v.tiltRad = singleSlopeRad;
+      }
+    }
+
+    this.lastExternalLoads = refreshedLoads;
+    this._syncPrimaryBridgeSummary();
   }
 
   private _findBridgeLoadMember(lx: number, deckOnly: boolean): InternalMember | null {

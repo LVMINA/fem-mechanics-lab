@@ -105,6 +105,26 @@ function clonePlain<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }
 
+/**
+ * Clamp a vehicle's center X coordinate so that both outer wheels (x ± wheelbase/2)
+ * remain strictly inside the valid bridge deck span [spanStart, spanEnd].
+ * If wheelbase >= deckSpan, safely clamps to the midpoint of the span.
+ */
+export function clampVehicleCenterX(
+  x: number,
+  wheelbase: number,
+  spanStart: number,
+  spanEnd: number
+): number {
+  const halfWb = Math.max(0, Number(wheelbase) || 0) * 0.5;
+  const minX = spanStart + halfWb;
+  const maxX = spanEnd - halfWb;
+  if (minX >= maxX) {
+    return 0.5 * (spanStart + spanEnd);
+  }
+  return Math.max(minX, Math.min(maxX, x));
+}
+
 export function normalizeVehicleDef(
   raw: Partial<VehicleDef> | Record<string, unknown>,
   index: number,
