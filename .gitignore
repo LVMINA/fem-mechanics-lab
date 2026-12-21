@@ -1,4 +1,9 @@
 node_modules/
+dist/
+dist-single/
+.vite/
 .DS_Store
 Thumbs.db
+desktop.ini
 *.log
+save/*.json

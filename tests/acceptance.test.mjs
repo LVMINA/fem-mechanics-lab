@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { FrameFemBackend } from '../src/solvers/frameFemBackend.js';
+import { FrameFemBackend } from '../src/core/fem/index.ts';
 import {
   createBridgePrattBlueprint,
   createBridgeArchBlueprint,
@@ -8,7 +8,7 @@ import {
   createPressDualPathBlueprint,
   createPressCellularBlueprint,
   PRESET_REGISTRY,
-} from '../src/experiments/presets.js';
+} from '../src/experiments/presets.ts';
 import {
   deepClone,
   splitMemberAtPoint,
@@ -18,8 +18,8 @@ import {
   mirrorSubgraphAcrossAxisX,
   buildTwoPointArcSubgraph,
   stampSubgraphIntoBlueprint,
-} from '../src/core/blueprint.js';
-import { captureRunSnapshot, computeComparisonDiff } from '../src/core/snapshot.js';
+} from '../src/core/blueprint.ts';
+import { captureRunSnapshot, computeComparisonDiff } from '../src/core/snapshot.ts';
 
 function runUntil(backend, totalSeconds, dt = 1 / 60) {
   const steps = Math.round(totalSeconds / dt);
